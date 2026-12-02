@@ -485,7 +485,7 @@ decisiones en [TRD-L3 §11](../docs/TRD/l3.md#11-operaciones).
 | `dq-findings` | `objectUser` | `l3/` | hallazgos de DQ |
 
 Escribir fuera de `l3/` da 403. Lo comprueba `permisos.py` del job `ops-script`
-(`13 de 13`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
+(`16 de 16`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
 (ver el [runbook de operación ad hoc](../docs/runbooks/operacion-ops.md)).
 
 **El bucket de L3 es `dc-descriptors`, no `frames`.** ITSC-334 reutilizó el bucket
@@ -726,7 +726,7 @@ tiene `l3` aplicado con `frames`. Todo por el humano, después del merge:
    `frames` destruidos, 2 creados sobre `dc-descriptors` y los 2 jobs
    actualizados en `L3_SUMMARIES_ROOT`**. Sin apply de `l1`: la cadena no cambia.
 3. `permisos.py` desde *Run job* (`ops-script`): la última línea debe ser
-   `permisos: 13 de 13 como se esperaba`.
+   `permisos: 16 de 16 como se esperaba`.
 
 Desde cero, el plan de `l3` muestra las cuatro cuentas, sus bindings y los cuatro jobs.
 En el PR de ITSC-396, sobre un proyecto ya aplicado, crea solo `l3-monthly-path` con
@@ -779,7 +779,8 @@ Regla: no lanzar a mano el mismo mes y modo que Scheduler esté ejecutando.
 Instancia del módulo `layer` con un solo modo: el job `ops-script` (y la service
 account `ops-script`), que corre un script Python tomado de GCS (ITSC-298). No
 es una capa de datos: no escribe en el lago, salvo crear `content_hash.json` en
-`dc-events/l2/` para el backfill del linaje (ITSC-368, abajo). Cómo se usa, qué ve el humano y los
+`dc-events/l2/` para el backfill del linaje (ITSC-368, abajo) y crear objetos bajo `viz/analysis/`
+para el censo de eventos de L2 (ITSC-436, abajo). Cómo se usa, qué ve el humano y los
 scripts de partida están en el
 [runbook de operación ad hoc](../docs/runbooks/operacion-ops.md).
 
@@ -792,10 +793,11 @@ scripts de partida están en el
   todo lo de `results/` a los 7.
 - **Acceso de la service account.** Lectura (`roles/storage.objectViewer`) de
   `landing/l1/`, `dc-events/l2/`, `dc-descriptors/l3/`, `dq-findings/{l1,l2,l3}/`,
-  `manifest/{l1,l2}/`, `viz/tiles/` y `ops/scripts/`, por el módulo `layer`
+  `manifest/{l1,l2}/`, `viz/{tiles,analysis}/` y `ops/scripts/`, por el módulo `layer`
   (`dc-descriptors/l3/` y `dq-findings/l3/` desde ITSC-336, para
   `l3_check_month.py`; el apply de `ops` agrega 2 bindings y no destruye
-  ninguno); y escritura solo en `ops/results/`
+  ninguno); y escritura solo en `ops/results/`,
+  en `viz/analysis/` y en el linaje (abajo)
   (`roles/storage.objectCreator`, un binding propio del stack porque el módulo
   da un solo rol por bucket). Sin roles de IAM ni `run.jobs.update`.
 - **Backfill del linaje (ITSC-368).** Un binding más, propio del stack:
@@ -805,6 +807,15 @@ scripts de partida están en el
   huella ya publicada, y cualquier otro nombre sigue dando 403. El apply de `ops`
   agrega 1 binding y no destruye ninguno. Va **antes** del backfill y del apply de
   `l3` ([Cambios requeridos de L3](../docs/runbooks/operacion-l3.md#cambios-requeridos)).
+- **Censo de eventos de L2 (ITSC-436).** Un binding más, propio del stack:
+  `roles/storage.objectCreator` sobre `viz` con la condición de que el nombre empiece por
+  `analysis/`. `l2_event_census.py` deja ahí sus tablas y su ficha
+  (`analysis/l2/provider=…/event-census/<muestra>/`); crea y no pisa ni borra, igual que
+  `results/`, y `viz/tiles/` sigue dando 403. La lectura de `analysis/` es el mismo viewer de
+  `viz` (arriba), con el que el script comprueba que el destino no tiene ya un `meta.json`.
+  `deploy-github` ya administra el IAM del bucket `viz` (`infra/stacks/batch/data/deploy.tf`): no
+  hace falta aplicar `data`. El apply de `ops` agrega 2 bindings (la lectura de `viz/analysis/` y
+  este) y no destruye ninguno.
 - **Cómputo.** 4 vCPU, 8 GiB, timeout 3600 s, `max_retries = 0` (un script ad
   hoc no se reintenta solo) y una sola tarea. La imagen es `ops_tools`
   (`layers/ops_tools/`, versión en su `VERSION`).

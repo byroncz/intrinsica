@@ -122,7 +122,8 @@ por su ruta completa**; nunca un dataset sobre un prefijo.
 ## Permisos de la service account `ops-script`
 
 Rol `roles/storage.objectViewer` (lectura y listado) con condición por prefijo,
-y `roles/storage.objectCreator` (solo crear) en `results/`. Sin roles de IAM, sin
+y `roles/storage.objectCreator` (solo crear) en `results/` y en `analysis/` de viz
+(ITSC-436). Sin roles de IAM, sin
 `run.jobs.update`: el script no puede darse permisos ni cambiar el job.
 
 | Bucket | Prefijo | Acceso |
@@ -133,6 +134,7 @@ y `roles/storage.objectCreator` (solo crear) en `results/`. Sin roles de IAM, si
 | `<proyecto>-dq-findings` | `l1/`, `l2/` | lectura |
 | `<proyecto>-manifest` | `l1/`, `l2/` | lectura |
 | `<proyecto>-viz` | `tiles/` | lectura |
+| `<proyecto>-viz` | `analysis/` | lectura, y solo crear objetos nuevos (salida de `l2_event_census.py`, ITSC-436) |
 | `<proyecto>-ops` | `scripts/` | lectura |
 | `<proyecto>-ops` | `results/` | solo crear objetos nuevos |
 
@@ -140,25 +142,27 @@ El escritor de `scripts/` no es esta service account sino `deploy-github`: `role
 con condición IAM al prefijo `scripts/` del bucket (stack `data`, `deploy.tf`), para que el apply
 de `ops` publique los scripts del repo (ITSC-406). El job solo lee ahí.
 
-La única escritura permitida en el lago es crear `content_hash.json` bajo `l2/` de
-`dc-events` (`objectCreator` con condición por nombre: no pisa ni borra, y un
-Parquet o un `content_hash.json` ya publicado da 403). Cualquier otra escritura (el
-resto del lago, `tiles/`, `scripts/`) falla con 403; `permisos.py` lo sigue
-comprobando con un nombre que no es ese. El script corre
+Las únicas escrituras permitidas en el lago son dos, ambas de solo crear
+(`objectCreator` con condición: no pisa ni borra): `content_hash.json` bajo `l2/` de
+`dc-events` (linaje; un Parquet o un `content_hash.json` ya publicado da 403) y
+cualquier objeto nuevo bajo `analysis/` de `viz` (ITSC-436). Cualquier otra
+escritura (el resto del lago, `tiles/`, `scripts/`) falla con 403; `permisos.py`
+lo sigue comprobando con un nombre que no es ninguna de las dos. El script corre
 con esta identidad y tiene la imagen entera a su disposición: el riesgo
 (ejecutar código arbitrario) lo acotan estos permisos, los límites de abajo, la
 aprobación del environment `gcp` y que ningún agente dispara el workflow.
 
-### Prueba negativa: escribir fuera de `results/` da 403
+### Prueba negativa: escribir fuera de `results/` y de las dos escrituras del lago da 403
 
 `permisos.py` lo comprueba dentro del job, con la identidad real: puede leer
-landing, dc-events y `tiles/` de viz, puede crear en `results/`, y recibe 403 al
-pisar un objeto de `results/`, escribir en `scripts/` o en cualquiera de los cinco
-buckets del lago (landing, dc-events, dq-findings, manifest y viz).
+landing, dc-events y `tiles/` y `analysis/` de viz, puede crear en `results/` y en
+`analysis/` de viz (ITSC-436), y recibe 403 al pisar un objeto de ellos, escribir en
+`scripts/` o en cualquiera de los cinco buckets del lago (landing, dc-events,
+dq-findings, manifest y viz, salvo `viz/analysis/`).
 
 `permisos.py` ya está en `scripts/` (lo publica el apply de `ops`; verifica con
 `gcloud storage ls gs://<proyecto>-ops/scripts/permisos.py`). Lánzalo con `script` = ese URI y sin `args`. Esperas la línea final
-`permisos: 13 de 13 como se esperaba` y el código de salida 0. Una línea `FALLO`
+`permisos: 16 de 16 como se esperaba` y el código de salida 0. Una línea `FALLO`
 dice qué permiso no es el esperado; si una escritura que debía dar 403 tuvo
 éxito, el script deja un objeto `ops-permisos-*` en ese bucket: bórralo y
 corrige el IAM antes de seguir. Se corre una vez tras el primer apply y cada vez
@@ -371,7 +375,7 @@ La hace el humano una vez que `ops_tools` está publicada y el stack aplicado:
 1. `seam_l2.py` desde Actions: el resumen trae URI, generation, SHA-256, el
    contenido y la línea final `θ: 50; bordes: 5400 (ok: 5400; fallos: 0)`. Debe
    terminar en minutos, no en horas.
-2. `permisos.py`: `permisos: 13 de 13 como se esperaba`.
+2. `permisos.py`: `permisos: 16 de 16 como se esperaba`.
 3. Un script de una línea, `import sys; sys.exit(1)`: la ejecución queda en rojo
    y el resumen muestra `Código de salida | 1`.
 
