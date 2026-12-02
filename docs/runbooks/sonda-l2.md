@@ -807,10 +807,11 @@ pares, `follow_se` con menos de 2 pares) queda vacío en el CSV.
 Cada evento hace par con el siguiente del mismo archivo, incluso si el par cruza
 dos row groups. El último evento de un mes hace par con el primero del **mes
 calendario siguiente** del mismo θ, y el par se cuenta en el mes del primero. No
-hay par si ese mes falta, no se pudo leer o no tiene eventos, ni para el último
-mes del rango: con `--to`, no se lee el mes siguiente. Por eso, al lanzar por
-tramos, el último mes de cada tramo queda sin su par con el primero del tramo
-siguiente.
+hay par si ese mes falta, no se pudo leer o no tiene eventos. Con `--to`, el mes
+siguiente a `--to` se lee solo por su primer evento (dos columnas, hasta el
+primer row group con filas) para cerrar el par del último mes del rango, y no
+emite fila. Por eso, lanzar por tramos da las mismas filas que una corrida
+completa.
 
 ### Memoria
 

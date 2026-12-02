@@ -336,11 +336,25 @@ def test_the_last_line_and_the_per_month_lines(lake, capsys):
     )
 
 
-def test_to_cuts_the_last_pair_because_the_next_month_is_not_read(lake, capsys):
+def test_to_still_closes_the_last_pair_with_the_first_event_of_the_next_month(
+    lake, capsys
+):
+    """H3: con `--to` el mes siguiente se lee solo por su primer evento y no emite fila."""
     code, _, rows = window(lake, capsys, "--to", "2023-01")
     assert code == 0
-    check_counts(rows[A, "2023-01"], events=4, pairs=3, follow_neg=2)
+    _, _, full = window(lake, capsys)
+    assert rows[A, "2023-01"] == full[A, "2023-01"]
+    check_counts(rows[A, "2023-01"], events=4, pairs=4, follow_neg=3)
     assert (A, "2023-02") not in rows
+    # B no tiene febrero: su último mes del rango sigue sin par, con o sin `--to`.
+    check_counts(rows[B, "2023-01"], pairs=4)
+
+
+def test_to_at_a_missing_next_month_leaves_the_last_month_without_pair(lake, capsys):
+    code, _, rows = window(lake, capsys, "--to", "2023-02")
+    assert code == 0
+    # Marzo de A falta: febrero no tiene par, aunque los ids encadenen con abril.
+    check_counts(rows[A, "2023-02"], pairs=1)
 
 
 def test_from_starts_at_the_given_month(lake, capsys):

@@ -17,7 +17,8 @@ contados en decimal exacto),
 
 Pares. Cada evento hace par con el siguiente. El último de un mes hace par con el primero del mes
 calendario siguiente del mismo θ, y el par se cuenta en el mes del primero; sin ese mes (falta, no se
-pudo leer, no tiene eventos, o queda fuera de `--to`) no hay par. Un par solo vale si
+pudo leer o no tiene eventos) no hay par. Con `--to`, el mes siguiente a `--to` se lee solo por su
+primer evento, para cerrar el par del último mes del rango; no emite fila. Un par solo vale si
 `reference_agg_trade_id` del segundo es igual a `extreme_agg_trade_id` del primero: si no, suma en
 `chain_breaks` y no entra en `follow`. `pairs` cuenta solo los pares que valen. `follow_se` es la
 desviación estándar muestral (n − 1) de `follow` sobre la raíz de `pairs`; vacía con menos de 2 pares.
@@ -248,14 +249,15 @@ def month_number(month: str) -> int:
     return int(year) * 12 + int(number) - 1
 
 
+def month_name(number: int) -> str:
+    return f"{number // 12:04d}-{number % 12 + 1:02d}"
+
+
 def month_range(first: str | None, last: str | None) -> list[str]:
     """Los meses `YYYY-MM` de `first` a `last`, ambos incluidos; vacío si falta un extremo."""
     if first is None or last is None:
         return []
-    return [
-        f"{n // 12:04d}-{n % 12 + 1:02d}"
-        for n in range(month_number(first), month_number(last) + 1)
-    ]
+    return [month_name(n) for n in range(month_number(first), month_number(last) + 1)]
 
 
 def as_float(values: pa.Array) -> pa.Array:
@@ -399,6 +401,21 @@ def read_file(fs: pafs.FileSystem, path: str, theta: Decimal) -> FileResult:
     return result
 
 
+def read_first(fs: pafs.FileSystem, path: str) -> tuple[int, Decimal] | None:
+    """El primer evento de un archivo, `(reference_agg_trade_id, confirm_price)`, o None si no hay.
+
+    Lee solo dos columnas y se detiene en el primer row group con filas.
+    """
+    names = ["reference_agg_trade_id", "confirm_price"]
+    with fs.open_input_file(path) as handle:
+        file = pq.ParquetFile(handle)
+        for index in range(file.num_row_groups):
+            table = file.read_row_group(index, columns=names)
+            if table.num_rows:
+                return tuple(table[name][0].as_py() for name in names)
+    return None
+
+
 def join_months(
     acc: Acc, last: tuple[Decimal, int, int], first: tuple[int, Decimal], theta: Decimal
 ) -> None:
@@ -439,6 +456,13 @@ def collect(
             for key in ((t, m) for t in catalog for m in months)
             if key in present
         }
+        # El mes siguiente al rango, si existe, solo da su primer evento para el par del último mes.
+        after = month_name(month_number(months[-1]) + 1) if months else None
+        for theta in catalog:
+            if (theta, after) in present:
+                futures[theta, after] = pool.submit(
+                    read_first, fs, present[theta, after].removeprefix("gs://")
+                )
         for theta in catalog:
             value = Decimal(theta)
             held = None  # (mes, FileResult) del mes anterior, a la espera de su par
@@ -466,6 +490,18 @@ def collect(
                     continue
                 held = (month, result)  # su fila cierra al resolverse el mes siguiente
             if held is not None:
+                first = None
+                if future := futures.pop(
+                    (theta, month_name(month_number(held[0]) + 1)), None
+                ):
+                    try:
+                        first = future.result()
+                    except Exception as exc:  # noqa: BLE001 - sin su primer evento no hay par
+                        log(
+                            f"FALLO θ={theta} mes siguiente a {held[0]}: {type(exc).__name__}: {exc}"
+                        )
+                if held[1].last is not None and first is not None:
+                    join_months(held[1].acc, held[1].last, first, value)
                 yield theta, held[0], held[1].acc
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
