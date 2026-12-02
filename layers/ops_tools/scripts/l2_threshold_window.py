@@ -440,25 +440,26 @@ def collect(
     """Genera `(θ, mes, acumulados)` de cada archivo leído, en cuanto cierra su mes.
 
     Genera `(θ, mes, None)` por cada mes faltante o ilegible. Un archivo por lector. Todos se piden
-    de entrada y se consumen en orden de θ y mes: el hilo principal une el último evento de un mes
+    de entrada, en orden de θ (sus meses y su mes siguiente al rango), y se consumen en ese orden: el hilo principal une el último evento de un mes
     con el primero del siguiente y suelta el futuro. El mes anterior queda abierto hasta saber si
     el siguiente le da un par.
     """
     pool = ThreadPoolExecutor(max_workers=readers)
     try:
-        futures = {
-            key: pool.submit(
-                read_file,
-                fs,
-                present[key].removeprefix("gs://"),
-                Decimal(key[0]),
-            )
-            for key in ((t, m) for t in catalog for m in months)
-            if key in present
-        }
+        # El pool es FIFO y el hilo principal consume por θ: se encola en ese mismo orden, los meses
+        # de un θ y enseguida su mes siguiente, para que cada línea salga al cerrar su mes.
         # El mes siguiente al rango, si existe, solo da su primer evento para el par del último mes.
         after = month_name(month_number(months[-1]) + 1) if months else None
+        futures = {}
         for theta in catalog:
+            for month in months:
+                if (theta, month) in present:
+                    futures[theta, month] = pool.submit(
+                        read_file,
+                        fs,
+                        present[theta, month].removeprefix("gs://"),
+                        Decimal(theta),
+                    )
             if (theta, after) in present:
                 futures[theta, after] = pool.submit(
                     read_first, fs, present[theta, after].removeprefix("gs://")
