@@ -483,3 +483,23 @@ def test_the_tail_between_row_groups_is_one_row_that_does_not_share_buffers():
     assert tail["confirm_price"][0].as_py() == Decimal(size)
     held = sum(b.size for array in tail.values() for b in array.buffers() if b)
     assert held < 100, held
+
+
+def test_excess_counts_are_exact_at_the_cut(tmp_path, capsys):
+    """H2: R=100, θ=0,1: C=111 está justo en el corte 0,10 y no cuenta; en float sí contaba."""
+    root = tmp_path / "l2"
+    events = [
+        (100, 111, 111, 1, 1, 2, 2),  # excess 0,10 exacto
+        (100, "111.00000001", "111.00000001", 1, 3, 4, 4),  # apenas sobre 0,10
+        (100, "112.5", "112.5", 1, 5, 6, 6),  # excess 0,25 exacto
+        (100, 120, 120, 1, 7, 8, 8),  # excess 1 exacto
+        (100, 130, 130, 1, 9, 10, 10),  # excess 2: sobre todos los cortes
+    ]
+    write_events(root, A, "2023-01", events, [5])
+    write_catalog(tmp_path, (A,))
+    code, _, rows = window(tmp_path, capsys)
+    assert code == 0
+    row = rows[A, "2023-01"]
+    check_counts(
+        row, events=5, excess_gt_10=4, excess_gt_25=2, excess_gt_50=2, excess_gt_100=1
+    )

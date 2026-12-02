@@ -11,7 +11,8 @@ Con R, C y E los precios de referencia, de confirmación y de extremo, d la dire
   - `follow` = d·(C′ − C) / (C·θ), con C′ el precio de confirmación del evento siguiente del mismo θ.
 
 Una fila por (θ, mes): `events`, `no_os`, `tmv_min`, `tmv_mean`, `excess_mean`, `excess_gt_10`,
-`excess_gt_25`, `excess_gt_50`, `excess_gt_100` (eventos con `excess` mayor que 0,10, 0,25, 0,50 y 1),
+`excess_gt_25`, `excess_gt_50`, `excess_gt_100` (eventos con `excess` mayor que 0,10, 0,25, 0,50 y 1,
+contados en decimal exacto),
 `pairs`, `follow_mean`, `follow_se`, `follow_neg` y `chain_breaks`.
 
 Pares. Cada evento hace par con el siguiente. El último de un mes hace par con el primero del mes
@@ -81,7 +82,14 @@ COLUMNS = (
     "direction",
 )
 # Los cortes de `excess` y el sufijo de su columna: 0,10 → `excess_gt_10`, 1 → `excess_gt_100`.
-EXCESS_CUTS = ((0.10, "10"), (0.25, "25"), (0.50, "50"), (1.0, "100"))
+EXCESS_CUTS = (
+    (Decimal("0.10"), "10"),
+    (Decimal("0.25"), "25"),
+    (Decimal("0.50"), "50"),
+    (Decimal(1), "100"),
+)
+EXACT = pa.decimal256(19, 8)  # |C − R| y R, exactos
+EXACT_FACTOR = pa.decimal256(20, 10)  # (1 + corte)·θ: θ de 8 cifras por un corte de 2
 CSV_NAME = "l2_threshold_window.csv"
 CSV_HEADER = [
     "theta",
@@ -269,10 +277,10 @@ def group_columns(table: pa.Table) -> dict[str, pa.Array]:
     return cols
 
 
-def count_events(acc: Acc, cols: dict[str, pa.Array], theta: float) -> None:
+def count_events(acc: Acc, cols: dict[str, pa.Array], theta: Decimal) -> None:
     """Las medidas por evento de un row group, sumadas a `acc`."""
     reference = as_float(cols["reference_price"])
-    scale = pc.multiply(reference, theta)
+    scale = pc.multiply(reference, float(theta))
     # La resta va en decimal, exacta; solo el cociente es de punto flotante.
     tmv = pc.divide(
         as_float(pc.abs(pc.subtract(cols["extreme_price"], cols["reference_price"]))),
@@ -294,15 +302,22 @@ def count_events(acc: Acc, cols: dict[str, pa.Array], theta: float) -> None:
     acc.tmv_min = min(acc.tmv_min, pc.min(tmv).as_py())
     acc.tmv_sum += pc.sum(tmv).as_py()
     acc.excess_sum += pc.sum(excess).as_py()
+    # Los conteos por corte son exactos, en decimal: `excess > cut` ⇔ |C − R| > (1 + cut)·R·θ.
+    # En float, 1,1 − 1 > 0,1 cuenta un evento que está justo en el corte.
+    moved = pc.cast(
+        pc.abs(pc.subtract(cols["confirm_price"], cols["reference_price"])), EXACT
+    )
+    base = pc.cast(cols["reference_price"], EXACT)
     for i, (cut, _) in enumerate(EXCESS_CUTS):
-        acc.excess_gt[i] += pc.sum(pc.greater(excess, cut)).as_py() or 0
+        limit = pc.multiply(base, pa.scalar((1 + cut) * theta, EXACT_FACTOR))
+        acc.excess_gt[i] += pc.sum(pc.greater(moved, limit)).as_py() or 0
 
 
 def count_pairs(
     acc: Acc,
     cols: dict[str, pa.Array],
     tail: dict[str, pa.Array] | None,
-    theta: float,
+    theta: Decimal,
 ) -> None:
     """Los pares (evento, siguiente) de un row group, con `tail` el último evento del anterior.
 
@@ -329,7 +344,7 @@ def count_pairs(
     step = pc.subtract(keep(nxt["confirm_price"]), previous)
     follow = pc.divide(
         pc.multiply(as_float(keep(prev["direction"])), as_float(step)),
-        pc.multiply(as_float(previous), theta),
+        pc.multiply(as_float(previous), float(theta)),
     )
     n_valid = len(follow)
     if n_valid == 0:
@@ -353,7 +368,7 @@ def last_row(cols: dict[str, pa.Array], n: int) -> dict[str, pa.Array]:
     return {k: cols[k].take(index) for k in TAIL_COLUMNS}
 
 
-def read_file(fs: pafs.FileSystem, path: str, theta: float) -> FileResult:
+def read_file(fs: pafs.FileSystem, path: str, theta: Decimal) -> FileResult:
     """Los acumulados de un archivo y su primer y último evento: un row group a la vez."""
     result = FileResult(Acc())
     tail = None
@@ -385,7 +400,7 @@ def read_file(fs: pafs.FileSystem, path: str, theta: float) -> FileResult:
 
 
 def join_months(
-    acc: Acc, last: tuple[Decimal, int, int], first: tuple[int, Decimal], theta: float
+    acc: Acc, last: tuple[Decimal, int, int], first: tuple[int, Decimal], theta: Decimal
 ) -> None:
     """El par entre el último evento de un mes (`last`) y el primero del siguiente (`first`)."""
     confirm, direction, extreme_id = last
@@ -393,7 +408,7 @@ def join_months(
     if reference_id != extreme_id:
         acc.chain_breaks += 1
         return
-    value = direction * float(next_confirm - confirm) / (float(confirm) * theta)
+    value = direction * float(next_confirm - confirm) / (float(confirm) * float(theta))
     acc.add_follow(1, value, 0.0)
     acc.follow_neg += value < 0
 
@@ -419,13 +434,13 @@ def collect(
                 read_file,
                 fs,
                 present[key].removeprefix("gs://"),
-                float(Decimal(key[0])),
+                Decimal(key[0]),
             )
             for key in ((t, m) for t in catalog for m in months)
             if key in present
         }
         for theta in catalog:
-            value = float(Decimal(theta))
+            value = Decimal(theta)
             held = None  # (mes, FileResult) del mes anterior, a la espera de su par
             for month in months:
                 future = futures.pop((theta, month), None)
