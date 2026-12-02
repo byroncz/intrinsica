@@ -312,15 +312,12 @@ def count_pairs(
     """
     n = len(cols["direction"])
     if tail is None:
-        prev = {
-            k: cols[k].slice(0, n - 1)
-            for k in ("confirm_price", "direction", "extreme_agg_trade_id")
-        }
+        prev = {k: cols[k].slice(0, n - 1) for k in TAIL_COLUMNS}
         nxt = {k: cols[k].slice(1) for k in ("confirm_price", "reference_agg_trade_id")}
     else:
         prev = {
             k: pa.concat_arrays([tail[k], cols[k].slice(0, n - 1)])
-            for k in ("confirm_price", "direction", "extreme_agg_trade_id")
+            for k in TAIL_COLUMNS
         }
         nxt = {k: cols[k] for k in ("confirm_price", "reference_agg_trade_id")}
     if len(nxt["confirm_price"]) == 0:
@@ -343,6 +340,19 @@ def count_pairs(
     acc.follow_neg += pc.sum(pc.less(follow, 0.0)).as_py()
 
 
+TAIL_COLUMNS = ("confirm_price", "direction", "extreme_agg_trade_id")
+
+
+def last_row(cols: dict[str, pa.Array], n: int) -> dict[str, pa.Array]:
+    """La cola del row group: su último evento, solo con las tres columnas que usa `count_pairs`.
+
+    `take` copia; un `slice` seguiría apuntando a los buffers del row group entero y lo mantendría
+    vivo mientras se lee el siguiente.
+    """
+    index = pa.array([n - 1])
+    return {k: cols[k].take(index) for k in TAIL_COLUMNS}
+
+
 def read_file(fs: pafs.FileSystem, path: str, theta: float) -> FileResult:
     """Los acumulados de un archivo y su primer y último evento: un row group a la vez."""
     result = FileResult(Acc())
@@ -363,7 +373,7 @@ def read_file(fs: pafs.FileSystem, path: str, theta: float) -> FileResult:
                 )
             count_events(result.acc, cols, theta)
             count_pairs(result.acc, cols, tail, theta)
-            tail = {k: cols[k].slice(n - 1) for k in cols}
+            tail = last_row(cols, n)
             del cols
     if tail is not None:
         result.last = (

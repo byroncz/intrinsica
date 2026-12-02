@@ -462,3 +462,24 @@ def test_without_arguments_and_without_project_it_is_a_usage_error(monkeypatch, 
     with pytest.raises(SystemExit) as exc:
         load().main([])
     assert exc.value.code == 2
+
+
+def test_the_tail_between_row_groups_is_one_row_that_does_not_share_buffers():
+    """H1: la cola no retiene el row group entero, solo una fila de tres columnas."""
+    module = load()
+    size = 10_000
+    cols = {
+        "reference_price": pa.array([Decimal(1)] * size, DEC),
+        "confirm_price": pa.array([Decimal(i + 1) for i in range(size)], DEC),
+        "extreme_price": pa.array([Decimal(1)] * size, DEC),
+        "reference_agg_trade_id": pa.array(range(size), pa.int64()),
+        "confirm_agg_trade_id": pa.array(range(size), pa.int64()),
+        "extreme_agg_trade_id": pa.array(range(size), pa.int64()),
+        "direction": pa.array([1] * size, pa.int8()),
+    }
+    tail = module.last_row(cols, size)
+    assert set(tail) == {"confirm_price", "direction", "extreme_agg_trade_id"}
+    assert [len(tail[k]) for k in tail] == [1, 1, 1]
+    assert tail["confirm_price"][0].as_py() == Decimal(size)
+    held = sum(b.size for array in tail.values() for b in array.buffers() if b)
+    assert held < 100, held
