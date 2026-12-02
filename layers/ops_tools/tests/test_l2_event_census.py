@@ -514,6 +514,8 @@ def test_a_failed_write_exits_1_and_still_prints_the_final_line(
         ("--from", "2023-04", "--to", "2023-03"),
         ("--readers", "0"),
         ("--sample", "../fuera"),
+        ("--sample", "."),
+        ("--sample", ".."),
     ],
 )
 def test_bad_usage_exits_2(lake, capsys, extra):

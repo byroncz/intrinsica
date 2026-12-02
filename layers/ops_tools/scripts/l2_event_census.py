@@ -128,7 +128,7 @@ EDGES_US = tuple(int(Decimal(edge) * 1_000_000) for edge in EDGES_S)
 BINS = len(EDGES_US) + 1
 FILE = re.compile(r"/theta=(0\.\d{8})/year=(\d{4})/month=(\d{2})/events\.parquet$")
 MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])$")
-SAMPLE = re.compile(r"[A-Za-z0-9._-]+$")
+SAMPLE = re.compile(r"(?!\.+$)[A-Za-z0-9._-]+$")
 DURATION_SUM = pa.decimal128(
     38, 0
 )  # la suma de un row group, exacta; int64 podría desbordar
