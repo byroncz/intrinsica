@@ -367,7 +367,7 @@ def collect(
     present: dict[tuple[str, str], str],
     readers: int,
 ):
-    """Genera `(θ, leídos, faltantes, conteos, por archivo)` de cada θ del catálogo al cerrarlo.
+    """Genera `(θ, por archivo, faltantes, conteos)` de cada θ del catálogo al cerrarlo.
 
     `por archivo` es `{mes: (events, no_os)}` de los archivos leídos y `faltantes`, la lista de
     meses sin archivo o ilegibles. Un archivo por lector. Todos se piden de entrada y se consumen en
