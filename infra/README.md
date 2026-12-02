@@ -796,7 +796,8 @@ scripts de partida están en el
   `manifest/{l1,l2}/`, `viz/{tiles,analysis}/` y `ops/scripts/`, por el módulo `layer`
   (`dc-descriptors/l3/` y `dq-findings/l3/` desde ITSC-336, para
   `l3_check_month.py`; el apply de `ops` agrega 2 bindings y no destruye
-  ninguno); y escritura solo en `ops/results/`
+  ninguno); y escritura solo en `ops/results/`,
+  en `viz/analysis/` y en el linaje (abajo)
   (`roles/storage.objectCreator`, un binding propio del stack porque el módulo
   da un solo rol por bucket). Sin roles de IAM ni `run.jobs.update`.
 - **Backfill del linaje (ITSC-368).** Un binding más, propio del stack:
