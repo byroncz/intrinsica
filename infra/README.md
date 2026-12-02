@@ -485,7 +485,7 @@ decisiones en [TRD-L3 §11](../docs/TRD/l3.md#11-operaciones).
 | `dq-findings` | `objectUser` | `l3/` | hallazgos de DQ |
 
 Escribir fuera de `l3/` da 403. Lo comprueba `permisos.py` del job `ops-script`
-(`13 de 13`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
+(`16 de 16`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
 (ver el [runbook de operación ad hoc](../docs/runbooks/operacion-ops.md)).
 
 **El bucket de L3 es `dc-descriptors`, no `frames`.** ITSC-334 reutilizó el bucket
