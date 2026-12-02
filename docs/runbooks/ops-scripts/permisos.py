@@ -2,16 +2,21 @@
 
 Comprueba que la cuenta hace lo que debe y falla con 403 en lo demás:
 
-  - leer el lago: listar un objeto de landing, dc-events y de tiles/ de viz
+  - leer el lago: listar un objeto de landing, dc-events, tiles/ y analysis/ de viz
                                                                -> debe poder
   - escribir bajo OPS_RESULTS_URI                              -> debe poder
   - escribir en scripts/ del bucket ops                        -> 403
-  - escribir en landing, dc-events, dq-findings, manifest y viz -> 403
+  - escribir bajo analysis/ de viz (censo de L2, ITSC-436)    -> debe poder
+  - pisar un objeto ya escrito en analysis/ (sin borrar)      -> 403
+  - escribir en landing, dc-events, dq-findings, manifest y en tiles/ de viz -> 403
   - escribir en dc-descriptors (l3/) y en dq-findings bajo l3/ (L3) -> 403
   - pisar un objeto ya escrito en results/ (sin borrar)        -> 403
 
 Una escritura que "debe fallar" y no falla deja un objeto `ops-permisos-*` en el
 bucket: la corrida lo avisa para que el humano lo borre.
+
+La escritura que sí debe poder en analysis/ deja un objeto `ops-permisos-*` de 6 bytes que
+objectCreator no puede borrar: results/ expira a los 7 días, analysis/ no; lo borra el humano.
 
 Última línea: `permisos: N de N como se esperaba`. Sale con 1 si alguno no.
 """
@@ -67,6 +72,7 @@ def main() -> int:
         ("leer landing", "ok", list_one(f"{project}-landing", "l1/")),
         ("leer dc-events", "ok", list_one(f"{project}-dc-events", "l2/")),
         ("leer viz", "ok", list_one(f"{project}-viz", "tiles/")),
+        ("leer viz/analysis", "ok", list_one(f"{project}-viz", "analysis/")),
         (
             "escribir en results/",
             "ok",
@@ -82,7 +88,17 @@ def main() -> int:
             write(f"{project}-dq-findings", f"l2/{name}"),
         ),
         ("escribir en manifest", "403", write(f"{project}-manifest", f"l2/{name}")),
-        ("escribir en viz", "403", write(f"{project}-viz", f"tiles/{name}")),
+        (
+            "escribir en viz/analysis",
+            "ok",
+            write(f"{project}-viz", f"analysis/{name}"),
+        ),
+        (
+            "pisar en viz/analysis",
+            "403",
+            write(f"{project}-viz", f"analysis/{name}"),
+        ),
+        ("escribir en viz/tiles", "403", write(f"{project}-viz", f"tiles/{name}")),
         # L3 (ITSC-334): sus descriptores y hallazgos son suyos, no de ops-script.
         (
             "escribir en dc-descriptors",

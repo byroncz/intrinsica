@@ -17,15 +17,16 @@ locals {
   ops     = local.buckets["ops"]
 
   # Solo lectura sobre el lago (landing, eventos, descriptores de L3, hallazgos,
-  # manifiesto y tiles de viz) y sobre los scripts. Lo que un script quiera dejar va a
-  # results/, abajo; la única escritura en el lago es la del linaje de L2 (más abajo).
+  # manifiesto, y tiles y analysis de viz) y sobre los scripts. Lo que un script quiera dejar
+  # va a results/, abajo; las escrituras en el lago son la del linaje de L2 y la de analysis/
+  # de viz (más abajo).
   access = {
     (local.buckets["landing"])        = { role = "roles/storage.objectViewer", prefixes = ["l1/"] }
     (local.buckets["dc-events"])      = { role = "roles/storage.objectViewer", prefixes = ["l2/"] }
     (local.buckets["dc-descriptors"]) = { role = "roles/storage.objectViewer", prefixes = ["l3/"] }
     (local.buckets["dq-findings"])    = { role = "roles/storage.objectViewer", prefixes = ["l1/", "l2/", "l3/"] }
     (local.buckets["manifest"])       = { role = "roles/storage.objectViewer", prefixes = ["l1/", "l2/"] }
-    (local.buckets["viz"])            = { role = "roles/storage.objectViewer", prefixes = ["tiles/"] }
+    (local.buckets["viz"])            = { role = "roles/storage.objectViewer", prefixes = ["tiles/", "analysis/"] }
     (local.ops)                       = { role = "roles/storage.objectViewer", prefixes = ["scripts/"] }
   }
 
@@ -122,6 +123,24 @@ resource "google_storage_bucket_iam_member" "lineage_creator" {
     title       = "ops-script-${local.buckets["dc-events"]}-lineage"
     description = "Creación de content_hash.json solo bajo l2/ (backfill del linaje, ITSC-368)"
     expression  = "resource.name.startsWith(\"projects/_/buckets/${local.buckets["dc-events"]}/objects/l2/\") && resource.name.endsWith(\"/content_hash.json\")"
+  }
+}
+
+# Censo de eventos de L2 (ITSC-436): `l2_event_census.py` deja sus tablas y su ficha bajo
+# `analysis/` del bucket viz, de donde salen los gráficos del cierre exploratorio. Mismo patrón
+# que results/: objectCreator crea objetos nuevos y no pisa ni borra, y la condición lo limita
+# al prefijo analysis/ (tiles/ y lo demás de viz siguen dando 403). Sin lectura ni listado aquí:
+# eso lo da el viewer de viz/analysis/ (`access`, arriba), que además deja comprobar que el
+# destino no tiene ya un meta.json.
+resource "google_storage_bucket_iam_member" "analysis_creator" {
+  bucket = local.buckets["viz"]
+  role   = "roles/storage.objectCreator"
+  member = "serviceAccount:${module.layer.service_account_emails["script"]}"
+
+  condition {
+    title       = "ops-script-${local.buckets["viz"]}-analysis"
+    description = "Escritura de ops-script solo bajo analysis/ de viz (censo de eventos de L2, ITSC-436)"
+    expression  = "resource.name.startsWith(\"projects/_/buckets/${local.buckets["viz"]}/objects/analysis/\")"
   }
 }
 
