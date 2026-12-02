@@ -138,7 +138,7 @@ resource "google_storage_bucket_iam_member" "analysis_creator" {
   member = "serviceAccount:${module.layer.service_account_emails["script"]}"
 
   condition {
-    title       = "ops-script-${local.buckets["viz"]}-analysis"
+    title       = "ops-script-${local.buckets["viz"]}-analysis-creator"
     description = "Escritura de ops-script solo bajo analysis/ de viz (censo de eventos de L2, ITSC-436)"
     expression  = "resource.name.startsWith(\"projects/_/buckets/${local.buckets["viz"]}/objects/analysis/\")"
   }
