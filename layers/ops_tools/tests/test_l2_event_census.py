@@ -481,6 +481,32 @@ def test_all_files_missing_in_the_range_exits_1_without_a_meta(lake, capsys):
     assert not (out_dir(lake, "2024-01_2024-01") / "meta.json").exists()
 
 
+def test_a_failed_write_exits_1_and_still_prints_the_final_line(
+    lake, capsys, monkeypatch
+):
+    module = load()
+
+    def broken(*_):
+        raise OSError("sin permiso")
+
+    monkeypatch.setattr(module, "write_tables", broken)
+    code = module.main(
+        [
+            "--catalog",
+            str(lake / "thetas.yaml"),
+            "--events-root",
+            str(lake / "l2"),
+            "--analysis-root",
+            str(lake / "analysis"),
+        ]
+    )
+    text = capsys.readouterr().out
+    assert code == 1
+    assert "FALLO no se pudo escribir" in text
+    assert last_line(text)["eventos"] == "10"
+    assert not (out_dir(lake) / "meta.json").exists()
+
+
 @pytest.mark.parametrize(
     "extra",
     [

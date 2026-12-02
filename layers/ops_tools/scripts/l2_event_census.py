@@ -592,6 +592,13 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
         events += counts.events
         del counts
 
+    def summary() -> None:
+        log(
+            f"event census: thetas={len(read_thetas)} archivos={files_read} "
+            f"faltantes={len(missing_files)} eventos={events} "
+            f"pared_s={time.perf_counter() - started:.1f}"
+        )
+
     code = 0 if files_read else 1
     if files_read:
         totals = table_totals(
@@ -605,6 +612,7 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
             and totals["hourly"]["no_os"] == totals["files"]["no_os"]
         ):
             log(f"FALLO las tablas no suman lo mismo: filas leídas={events} {totals}")
+            summary()
             return 1
         meta = {
             "script": "l2_event_census.py",
@@ -638,12 +646,9 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
             log(f"ficha en {dest}/meta.json")
         except Exception as exc:  # noqa: BLE001 - sin salida completa no hay ficha
             log(f"FALLO no se pudo escribir en {dest}: {type(exc).__name__}: {exc}")
+            summary()
             return 1
-    log(
-        f"event census: thetas={len(read_thetas)} archivos={files_read} "
-        f"faltantes={len(missing_files)} eventos={events} "
-        f"pared_s={time.perf_counter() - started:.1f}"
-    )
+    summary()
     return code
 
 
