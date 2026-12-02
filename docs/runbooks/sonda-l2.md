@@ -731,3 +731,93 @@ ITSC-339. El script nuevo llega a `gs://<proyecto>-ops/scripts/` con el apply de
 En local: `uv run layers/ops_tools/scripts/l2_event_durations.py --events-root
 <raíz L2 hive> --out /tmp/o.csv`. Sale con 1 si no hay eventos, y con `FALLO` si
 hay un nulo o un evento con `extreme < reference`.
+
+## Señales de la ventana útil de umbrales por θ y mes (ITSC-435)
+
+`layers/ops_tools/scripts/l2_threshold_window.py` mide, para cada θ del catálogo
+y cada mes, una fila de señales sobre los eventos de L2. Solo lee
+`events.parquet` (siete columnas, un row group a la vez, con lectores en
+paralelo) y no escribe en el lago. Es una medición: el script no emite veredicto.
+
+1. Comprueba que el script está publicado (el apply del stack `ops` lo publica
+   tras el merge): `gcloud storage ls gs://<proyecto>-ops/scripts/l2_threshold_window.py`.
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l2_threshold_window.py
+   args   =
+   ```
+
+   Sin `args` lee el catálogo de `gs://<proyecto>-manifest/l2/thetas.yaml` y los
+   eventos de `gs://<proyecto>-dc-events/l2` (binance, spot, BTCUSDT), y deja el
+   CSV en `gs://<proyecto>-ops/results/<ejecución>/l2_threshold_window.csv`.
+
+   | Argumento | Para qué |
+   |---|---|
+   | `--from YYYY-MM`, `--to YYYY-MM` | Meses, ambos incluidos. Por defecto, del primer al último mes con archivo |
+   | `--readers N` | Archivos leídos a la vez (8 por defecto) |
+   | `--out` | Dónde deja el CSV; debe estar bajo `OPS_RESULTS_URI`. Una ruta que termina en `/` es un directorio |
+   | `--catalog`, `--events-root` | Catálogo y raíz de L2, para correr en local |
+   | `--provider`, `--market`, `--asset` | La serie (binance, spot, BTCUSDT) |
+
+   El job vence a los 3.600 s: si no alcanza, lánzalo por tramos con `--from` y
+   `--to`. Lo que se imprimió queda en el log.
+
+3. Lee la salida. Imprime una línea por `(θ, mes)` en cuanto la cierra, la ruta
+   del CSV y, como última línea:
+
+   ```text
+   threshold window: thetas=<θ con archivo> archivos=<leídos> faltantes=<sin archivo o ilegibles> eventos=<total> pared_s=<segundos>
+   ```
+
+   Sale con 0 si leyó al menos un archivo, con 1 si no leyó ninguno o no pudo
+   listar o leer el catálogo, y con 2 por un argumento mal dado. Un `(θ, mes)`
+   sin archivo o ilegible (línea `FALLO`) no tiene fila.
+
+### Qué significa cada columna
+
+Con R, C y E los precios de referencia, confirmación y extremo de un evento, d su
+`direction` (`1` o `-1`) y θ el umbral de la partición:
+
+- `tmv` = |E − R| / (R·θ) y `excess` = |C − R| / (R·θ) − 1. Los cocientes van en
+  punto flotante; la resta de precios, en decimal exacto.
+- `follow` = d·(C′ − C) / (C·θ), con C′ el precio de confirmación del evento
+  siguiente del mismo θ.
+
+| Columna | Qué es |
+|---|---|
+| `theta`, `month` | La partición (`YYYY-MM`) |
+| `events` | Eventos del archivo |
+| `no_os` | Eventos sin overshoot: `extreme_agg_trade_id` = `confirm_agg_trade_id` |
+| `tmv_min`, `tmv_mean` | Mínimo y media de `tmv` |
+| `excess_mean` | Media de `excess` |
+| `excess_gt_10`, `excess_gt_25`, `excess_gt_50`, `excess_gt_100` | Conteo exacto de eventos con `excess` mayor que 0,10, 0,25, 0,50 y 1 |
+| `pairs` | Pares (evento, siguiente) con la cadena de ids intacta; son los que entran en `follow` |
+| `follow_mean` | Media de `follow` sobre esos pares |
+| `follow_se` | Desviación estándar muestral (n − 1) de `follow` sobre la raíz de `pairs` |
+| `follow_neg` | Pares con `follow` negativo |
+| `chain_breaks` | Pares cuyo `reference_agg_trade_id` no es el `extreme_agg_trade_id` del anterior; no entran en `follow` |
+
+Un valor sin definir (`tmv_*` y `excess_mean` sin eventos, `follow_mean` sin
+pares, `follow_se` con menos de 2 pares) queda vacío en el CSV.
+
+### Cómo se arman los pares
+
+Cada evento hace par con el siguiente del mismo archivo, incluso si el par cruza
+dos row groups. El último evento de un mes hace par con el primero del **mes
+calendario siguiente** del mismo θ, y el par se cuenta en el mes del primero. No
+hay par si ese mes falta, no se pudo leer o no tiene eventos. Con `--to`, el mes
+siguiente a `--to` se lee solo por su primer evento (dos columnas, hasta el
+primer row group con filas) para cerrar el par del último mes del rango, y no
+emite fila. Por eso, lanzar por tramos da las mismas filas que una corrida
+completa.
+
+### Memoria
+
+Un lector tiene a lo sumo un row group de siete columnas más una fila de cola del
+row group anterior. Entre archivos sobreviven solo los acumulados del mes y su
+primer y último evento, con los que el hilo principal arma el par entre meses.
+
+En local: `uv run layers/ops_tools/scripts/l2_threshold_window.py --catalog
+<thetas.yaml> --events-root <raíz L2 hive> --out /tmp/o.csv`.
