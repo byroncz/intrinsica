@@ -429,6 +429,66 @@ PY
 Ajusta los nombres de columna al contrato del lago
 ([§7.3 del TRD](../TRD/l1.md) y `docs/data-contracts.md`) si difieren.
 
+## Sonda de ticks por hora: `l1_hour_ticks.py` (ITSC-437)
+
+El censo de L2 (ITSC-436) mostró que unas pocas horas juntan un tercio de los eventos de un umbral.
+La tabla por hora no dice si esa ráfaga está en los ticks o la fabrica el dato. Esta sonda mide los
+ticks de L1 de una lista de horas. Solo lee el `consolidated.parquet` de L1; no dibuja ni concluye, y
+su lectura la hace el arquitecto, fuera del repo.
+
+Para cada hora de `--hours` abre el `consolidated.parquet` de su mes y lee `agg_trade_id`, `price`,
+`is_buyer_maker` y `transact_time`. La hora es `[HH:00:00, HH+1:00:00)` en UTC: el borde inferior
+entra y el superior no. Con las estadísticas de `transact_time` de cada row group lee solo los que
+tocan la hora; si un row group no las trae, lo lee. Abre el archivo por su ruta completa, por la
+[trampa del 403](operacion-l3.md#la-trampa-del-403-por-prefijo), y no importa ninguna capa. Pico de
+memoria: un row group más los ticks de la hora (cuatro columnas), que se liberan al cerrarla.
+
+**Cómo lanzarla.** El apply del stack `ops` publica el script en `scripts/`; verifica con
+`gcloud storage ls gs://<proyecto>-ops/scripts/l1_hour_ticks.py`. *Actions → Run job*: `job` =
+`ops-script`, `script` = `gs://<proyecto>-ops/scripts/l1_hour_ticks.py` (la URI completa), `args` =
+`--hours 2020-03-12T10,2020-03-05T10`. Las corridas las lanza y aprueba el humano.
+
+| `args` | Efecto |
+| --- | --- |
+| `--hours` | Obligatorio: horas UTC `YYYY-MM-DDTHH`, sin repetidos; se miden en el orden dado |
+| `--thetas` | Umbrales de los giros, cada uno entre 0 y 1 (por defecto `0.00098052,0.00307035,0.00961428,0.02057799`) |
+| `--landing-root` | Otra raíz de L1, también local con la misma disposición hive (por defecto `gs://<proyecto>-landing/l1`) |
+| `--provider`, `--market`, `--asset` | Otra serie (por defecto `binance`, `spot`, `BTCUSDT`) |
+| `--out` | Otra ruta del CSV; una ruta que termina en `/` es un directorio |
+
+**Dónde queda.** En `results/<ejecución>/l1_hour_ticks.csv` del bucket `ops`, con el encabezado
+`hour,measure,value` y una fila por hora y medida. El log trae una línea por hora (`hora <hora>:
+medida=valor …`) en cuanto la cierra; después, la ruta del CSV y, como **última línea**, `hour ticks:
+hours=… ticks=… pared_s=…`. Un valor sin dato sale vacío en el CSV y `-` en el log.
+
+**Qué significa cada medida.** Todo va en el orden del archivo (`stored`) salvo donde se dice otra
+cosa. Un par es un tick y el siguiente. `is_buyer_maker` verdadero es una venta; falso, una compra.
+
+| Medida | Significado |
+| --- | --- |
+| `ticks` | Ticks de la hora |
+| `id_gaps` | Pares con un salto de `agg_trade_id` mayor que 1 |
+| `id_backward` | Pares con un salto de `agg_trade_id` menor o igual que 0 |
+| `time_backward` | Pares con `transact_time` decreciente |
+| `first_price`, `last_price`, `min_price`, `max_price` | Precios exactos (el `decimal128(18, 8)`), sin ceros de sobra |
+| `seconds_with_ticks`, `max_ticks_in_second` | Segundos con al menos un tick y el máximo de ticks en un segundo |
+| `pairs`, `pairs_flat` | Pares de la hora (`ticks − 1`) y los de precio igual |
+| `pairs.<clase>.<tamaño>` | Pares con cambio de precio. `r = (p₂ − p₁) / p₁` en float64. Clase: `bounce` (cambia el lado y el precio va hacia el nuevo agresor), `with_side` (mismo lado y el precio sigue al agresor) u `other` (el resto). Tamaño de `\|r\|`, con el borde inferior incluido: `lt_0p1` (< 0,001), `0p1_0p3`, `0p3_1` y `ge_1` (≥ 0,01). Doce celdas |
+| `pairs_zero_wait.<clase>.<tamaño>` | Las mismas doce celdas, solo con los pares de igual `transact_time` |
+| `bounce_p50`, `bounce_p90`, `bounce_p99`, `bounce_max` | Cuantiles de `\|r\|` en la clase `bounce` (interpolación lineal) y su máximo |
+| `instants`, `instants_multi` | Instantes (rachas de ticks seguidos con la misma `transact_time`) y los de 2 o más ticks |
+| `instants_range.<ge_0p1\|ge_0p3\|ge_1>` | Instantes cuyo rango `(máximo − mínimo) / mínimo` es al menos 0,001, 0,003 o 0,01 |
+| `instants_range_one_side.<…>` | De esos, los que tienen todos sus ticks del mismo lado |
+| `spikes.<ge_0p3\|ge_1>` | Puntas de un tick de tamaño `s` (0,003 o 0,01): `\|r\|` del par anterior y del siguiente son al menos `s`, de signo contrario, y `\|p[i+1] / p[i−1] − 1\| < s / 2` |
+| `spikes_side_ok.<…>` | De esas, las de lado coherente: sube con agresor comprador o baja con agresor vendedor |
+| `turns.<θ>.<serie>` | Giros de directional change tick a tick en float64, sin regla de empates (es una medida, no el detector de L2). Series: `stored`; `by_id` (por `agg_trade_id`); `per_instant` (el último tick de cada instante); `per_second` (la mediana de cada segundo con ticks; con cantidad par, el elemento `n // 2` de los ordenados) |
+
+**Códigos:** **0** si midió todas las horas; **1** si alguna falló (falta el archivo del mes, la hora no
+tiene ticks o la lectura falla: imprime `FALLO hora …` y sigue con la siguiente); **2** por uso
+(`--hours` ausente, mal escrito o con repetidos; `--thetas` inválido; sin `--landing-root` ni
+`OPS_RESULTS_URI`; `--out` `gs://` fuera de `results/`). Si el CSV no se puede escribir, sale con **0**
+y lo avisa en el log con `no se guardó la tabla en …`. Solo lee; lo único que escribe es el CSV.
+
 ## Costo real
 
 Con la configuración de 4 vCPU y 16 GiB y `s` = pared de la tarea en
