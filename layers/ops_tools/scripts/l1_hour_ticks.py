@@ -412,16 +412,25 @@ def measure_hour(ids, price, sold, times, thetas: list[str]) -> dict:
     measure_spikes(price, sold, r, out)
     del r
 
-    real = price.astype(np.float64) / SCALE
-    series = {
-        "stored": real.tolist(),
-        "by_id": real[np.argsort(ids, kind="stable")].tolist(),
-        "per_instant": real[last].tolist(),
-        "per_second": (medians.astype(np.float64) / SCALE).tolist(),
-    }
-    for theta in thetas:
+    # Una serie a la vez: se arma, se miden todos los θ y se suelta antes de armar la siguiente,
+    # para que el pico extra sea una sola serie y nunca convivan dos copias del mismo dato.
+    counted: dict[str, list[int]] = {}
+    for name in SERIES:
+        if name == "stored":
+            source = price
+        elif name == "by_id":
+            source = price[np.argsort(ids, kind="stable")]
+        elif name == "per_instant":
+            source = price[last]
+        else:
+            source = medians
+        series = (source.astype(np.float64) / SCALE).tolist()
+        del source
+        counted[name] = [turns(series, float(theta)) for theta in thetas]
+        del series
+    for i, theta in enumerate(thetas):
         for name in SERIES:
-            out[f"turns.{theta}.{name}"] = turns(series[name], float(theta))
+            out[f"turns.{theta}.{name}"] = counted[name][i]
     return out
 
 
