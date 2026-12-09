@@ -954,3 +954,140 @@ prefijo, en el [runbook de operación de L3](operacion-l3.md)).
 
 En local: `uv run layers/ops_tools/scripts/l2_event_census.py --catalog
 <thetas.yaml> --events-root <raíz L2 hive> --analysis-root /tmp/analysis`.
+
+## Señales de la ventana útil de umbrales por θ y día, sumables (ITSC-438)
+
+`layers/ops_tools/scripts/l2_window_daily.py` mide las mismas señales que
+`l2_threshold_window.py` (ITSC-435), pero por θ y por **día** y con estadísticos
+que se pueden sumar: la semana, o cualquier otra ventana, sale de sumar días sin
+volver a correr. Solo lee `events.parquet` (ocho columnas: `reference_price`,
+`confirm_price`, `extreme_price`, los tres `*_agg_trade_id`, `direction` y
+`confirm_time`, un row group a la vez, con lectores en paralelo). Es una
+medición: el script no emite veredicto.
+
+1. Comprueba que el script está publicado (el apply del stack `ops` lo publica
+   tras el merge) y que el stack ya tiene el permiso de `analysis/` (ITSC-436):
+   `gcloud storage ls gs://<proyecto>-ops/scripts/l2_window_daily.py`.
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l2_window_daily.py
+   args   =
+   ```
+
+   Sin `args` lee todo el histórico y deja la salida en:
+
+   ```text
+   gs://<proyecto>-viz/analysis/l2/provider=binance/market=spot/asset=BTCUSDT/threshold-window-daily/<desde>_<hasta>/
+   ├── daily.parquet
+   ├── files.parquet
+   └── meta.json
+   ```
+
+   | Argumento | Para qué |
+   |---|---|
+   | `--from YYYY-MM`, `--to YYYY-MM` | Meses, ambos incluidos. Por defecto, del primer al último mes con archivo |
+   | `--sample` | Nombre de la subcarpeta. Por defecto `<desde>_<hasta>`, los meses del rango |
+   | `--readers N` | Archivos leídos a la vez (8 por defecto) |
+   | `--analysis-root` | Raíz de la salida (`gs://<proyecto>-viz/analysis` por defecto; también una ruta local) |
+   | `--catalog`, `--events-root` | Catálogo y raíz de L2, para correr en local |
+   | `--provider`, `--market`, `--asset` | La serie (binance, spot, BTCUSDT) |
+
+   **No pisa.** Si el destino ya tiene `meta.json`, sale con 2 antes de leer:
+   elige otro `--sample`. El job vence a los 3.600 s: si no alcanza, lánzalo por
+   tramos de meses con `--from` y `--to` (cada tramo en su `--sample`). Las filas
+   diarias de dos tramos se suman por (θ, día), porque cada tramo cierra con el mes
+   siguiente el par de su último mes.
+
+3. Lee el log: una línea por θ al cerrarlo
+   (`θ=… archivos=… faltantes=… events=… no_os=… pairs=… chain_breaks=… dias=…`,
+   con `dias` las filas de ese θ en `daily.parquet`), las rutas escritas y, como
+   última línea:
+
+   ```text
+   window daily: thetas=<θ con archivo> archivos=<leídos> faltantes=<sin archivo o ilegibles> eventos=<total> pared_s=<segundos>
+   ```
+
+   Sale con 0 si leyó al menos un archivo, con 1 si no leyó ninguno, no pudo
+   listar o leer el catálogo o no pudo escribir, y con 2 por un argumento mal
+   dado o un destino que ya tiene `meta.json`.
+
+4. **`meta.json` se escribe de última:** su presencia dice que la salida está
+   completa. Si falta, la corrida se cortó (vencimiento, fallo): borra la carpeta
+   a mano o usa otro `--sample`. Descarga la carpeta entera y compártela.
+
+### Qué significa cada columna
+
+Con R, C y E los precios de referencia, confirmación y extremo de un evento, d su
+`direction` (`1` o `-1`) y θ el umbral de la partición, las medidas son las de
+`l2_threshold_window.py`: `tmv` = |E − R| / (R·θ), `excess` = |C − R| / (R·θ) − 1
+y `follow` = d·(C′ − C) / (C·θ), con C′ el precio de confirmación del evento
+siguiente del mismo θ. Los cocientes van en punto flotante; la resta de precios y
+los conteos de `excess`, en decimal exacto.
+
+El día de un evento es la fecha UTC de su `confirm_time`, **no** el mes del
+archivo: un evento se escribe en el mes que lo cierra (ADR-L2-06), pero su día es
+el de su confirmación. Un evento de un archivo de febrero puede caer el 31 de
+enero.
+
+`daily.parquet`, una fila por (θ, día) con al menos un evento. Todas las columnas
+se suman entre días, salvo `tmv_min`, que se combina con el mínimo:
+
+| Columna | Qué es |
+|---|---|
+| `theta` | El umbral, como texto (`0.00010000`) |
+| `day` | Fecha UTC de `confirm_time` |
+| `events` | Eventos confirmados ese día |
+| `no_os` | De ellos, los sin overshoot: `extreme_agg_trade_id` = `confirm_agg_trade_id` |
+| `tmv_min`, `tmv_sum` | Mínimo y suma de `tmv` |
+| `excess_sum` | Suma de `excess` |
+| `excess_gt_10`, `excess_gt_25`, `excess_gt_50`, `excess_gt_100` | Conteo exacto de eventos con `excess` mayor que 0,10, 0,25, 0,50 y 1 |
+| `pairs` | Pares (evento, siguiente) con la cadena de ids intacta; son los que entran en `follow` |
+| `follow_sum` | Suma de `follow` sobre esos pares |
+| `follow_sq_sum` | Suma de `follow` al cuadrado, para la desviación estándar de cualquier ventana |
+| `follow_neg` | Pares con `follow` negativo |
+| `chain_breaks` | Pares cuyo `reference_agg_trade_id` no es el `extreme_agg_trade_id` del anterior; no entran en `follow` |
+
+`files.parquet`, una fila por archivo leído, también el que tiene cero eventos
+(así se distingue de un faltante, que no tiene fila):
+
+| Columna | Qué es |
+|---|---|
+| `theta` | El umbral |
+| `year`, `month` | Los del archivo, no los de los eventos |
+| `events`, `no_os` | Eventos del archivo y, de ellos, sin overshoot |
+
+`meta.json` trae: `script`, `ops_tools_version`, `execution`, `date`, la serie,
+`sample`, `months` (rango), `thetas` (el catálogo) y `thetas_read`, `files_read`,
+`events`, `tables` (filas y totales de cada tabla) y `missing_files` (los
+`(θ, mes)` sin archivo o ilegibles).
+
+### Cómo se arman los pares
+
+Las reglas son las de `l2_threshold_window.py`. Cada evento hace par con el
+siguiente del mismo archivo, incluso si el par cruza dos row groups o la
+medianoche. El último evento de un mes hace par con el primero del **mes
+calendario siguiente** del mismo θ. No hay par si ese mes falta, no se pudo leer
+o no tiene eventos. Con `--to`, el mes siguiente a `--to` se lee solo por su
+primer evento y no emite fila. **El par se cuenta en el día de su primer
+evento**, y si la cadena de ids se rompe, suma en `chain_breaks` de ese mismo día.
+
+### Cómo leer el resultado
+
+Las dos tablas deben sumar lo mismo en `events` y `no_os` por θ. Si no, el script
+no escribe `meta.json` y sale con 1. Sumando las filas diarias de un (θ, mes de
+archivo) se obtienen los conteos de `l2_threshold_window` (ITSC-435), y las medias
+salen como `tmv_sum / events`, `excess_sum / events` y `follow_sum / pairs`.
+
+### Memoria
+
+Un lector tiene a lo sumo un row group de ocho columnas más una fila de cola del
+row group anterior. De un archivo sobreviven solo sus acumulados por día y su
+primer y último evento; el hilo principal arma con ellos el par entre meses, suma
+los días por θ y, al cerrarlo, los pasa a columnas Arrow. No importa ninguna capa
+y lee cada archivo por su ruta completa (la trampa del 403 por prefijo, en el
+[runbook de operación de L3](operacion-l3.md)).
+
+En local: `uv run layers/ops_tools/scripts/l2_window_daily.py --catalog
+<thetas.yaml> --events-root <raíz L2 hive> --analysis-root /tmp/analysis`.
