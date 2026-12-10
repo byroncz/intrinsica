@@ -955,6 +955,189 @@ prefijo, en el [runbook de operación de L3](operacion-l3.md)).
 En local: `uv run layers/ops_tools/scripts/l2_event_census.py --catalog
 <thetas.yaml> --events-root <raíz L2 hive> --analysis-root /tmp/analysis`.
 
+## Censo de duración neta y de duración por fase, por θ y semana (ITSC-439)
+
+`layers/ops_tools/scripts/l3_duration_census.py` es el segundo censo del cierre
+exploratorio, el de L3. Mide dos cosas que el censo de L2 no ve: cuánto cambia la
+temporalidad de los eventos si se descuenta el tiempo sin ticks (`net_duration`)
+y cuánto dura cada fase del evento (confirmación y overshoot). Solo cuenta y
+guarda: no dibuja ni analiza. Lee tres archivos por (θ, mes), un row group a la
+vez y con lectores en paralelo:
+
+| Archivo | Capa | Columnas |
+|---|---|---|
+| `events.parquet` | L2 | `reference_time`, `confirm_time`, `extreme_time`, `confirm_agg_trade_id`, `extreme_agg_trade_id` |
+| `summaries.parquet` | L3 | `confirm_agg_trade_id`, `c_duration`, `os_duration` |
+| `path.parquet` | L3 | `confirm_agg_trade_id`, `c_idle_fraction`, `os_idle_fraction` |
+
+Los une por `confirm_agg_trade_id` dentro del mismo θ y mes. Un evento de L2 sin
+fila en `summaries` o en `path` no se descarta: su `net_duration` es nula y
+cuenta en `net_null`.
+
+1. Comprueba que el script está publicado (el Deploy de `ops` lo sube tras el
+   merge; no hay orden entre stacks):
+   `gcloud storage ls gs://<proyecto>-ops/scripts/l3_duration_census.py`.
+   No pide permisos nuevos: `ops-script` ya lee L2 y L3 y ya crea objetos bajo
+   `analysis/` de viz (ITSC-436).
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l3_duration_census.py
+   args   =
+   ```
+
+   Sin `args` lee todo el histórico de L2 y deja la salida en:
+
+   ```text
+   gs://<proyecto>-viz/analysis/l3/provider=binance/market=spot/asset=BTCUSDT/duration-census/<desde>_<hasta>/
+   ├── weekly_net.parquet
+   ├── weekly_phase.parquet
+   ├── files.parquet
+   └── meta.json
+   ```
+
+   | Argumento | Para qué |
+   |---|---|
+   | `--from YYYY-MM`, `--to YYYY-MM` | Meses, ambos incluidos. Por defecto, del primer al último mes con `events.parquet` |
+   | `--sample` | Nombre de la subcarpeta. Por defecto `<desde>_<hasta>`, los meses del rango |
+   | `--readers N` | `(θ, mes)` leídos a la vez (8 por defecto) |
+   | `--analysis-root` | Raíz de la salida (`gs://<proyecto>-viz/analysis` por defecto; también una ruta local) |
+   | `--catalog`, `--events-root`, `--l3-root` | Catálogo, raíz de L2 y raíz de L3 (`gs://<proyecto>-dc-descriptors/l3`), para correr en local |
+   | `--provider`, `--market`, `--asset` | La serie (binance, spot, BTCUSDT) |
+
+   **No pisa.** Si el destino ya tiene `meta.json`, sale con 2 antes de leer: elige
+   otro `--sample`. El job vence a los 3.600 s y lee tres archivos por (θ, mes):
+   si no alcanza, lánzalo por tramos de meses con `--from` y `--to` (cada tramo
+   en su `--sample`). Las llaves (semana, tramo) no dependen del archivo, así que
+   dos tramos se pueden sumar.
+
+3. Lee el log: una línea por θ al cerrarlo
+   (`θ=… archivos=… faltantes=… events=… no_os=… net_null=… touched=… duration_sum_us=… discount_sum_us=…`),
+   las rutas escritas y, como última línea:
+
+   ```text
+   duration census: thetas=<θ con archivo> archivos=<leídos> faltantes=<sin events.parquet o ilegibles> eventos=<total> pared_s=<segundos>
+   ```
+
+   Sale con 0 si leyó al menos un (θ, mes), con 1 si no leyó ninguno, no pudo
+   listar o leer el catálogo, no pudo escribir o las tres tablas no suman lo
+   mismo, y con 2 por un argumento mal dado o un destino que ya tiene `meta.json`.
+
+4. **`meta.json` se escribe de última:** su presencia dice que la salida está
+   completa. Si falta, la corrida se cortó (vencimiento, fallo): borra la carpeta
+   a mano o usa otro `--sample`. Descarga la carpeta entera y compártela con el
+   arquitecto, que hace la lectura en el plan de cierre.
+
+### Qué significa cada columna
+
+La duración, las fases y la semana salen de L2: `duration` =
+`extreme_time − reference_time`; `c_span` = `confirm_time − reference_time`;
+`os_span` = `extreme_time − confirm_time`, todo en µs. La semana es la de
+`confirm_time` en UTC y empieza el lunes a las 00:00, igual que en el censo de L2.
+Un evento es **sin overshoot** si `extreme_agg_trade_id` = `confirm_agg_trade_id`.
+
+`net_duration` es la N de la vista `derived` (contrato de datos, «`net_duration`
+es N»). A `duration` se le restan cuatro silencios, y un término nulo cuenta 0:
+
+1. `c_idle_fraction · c_duration`: los huecos dentro de la confirmación.
+2. `os_idle_fraction · os_duration`: los huecos dentro del overshoot.
+3. `confirm_time − c_duration − reference_time`, si es **estrictamente** mayor que
+   10 000 000 µs: el hueco pegado a la referencia.
+4. `extreme_time − os_duration − confirm_time`, si es estrictamente mayor que
+   10 000 000 µs: el hueco pegado a la confirmación.
+
+El resultado se redondea al microsegundo antes de asignarle tramo. Un hueco de 10 s
+exactos no descuenta; uno de 10 s más 1 µs sí. Sin fila de `summaries` o de `path`,
+`net_duration` es nula. Si el `path.parquet` trae un `silence_us` en sus metadatos
+distinto de 10 000 000, el (θ, mes) es un faltante: la fórmula ya no valdría.
+
+`weekly_net.parquet`, una fila por (θ, semana, `duration_bin`, `net_bin`) con al
+menos un evento:
+
+| Columna | Qué es |
+|---|---|
+| `theta` | El umbral, como texto (`0.00010000`) |
+| `week` | Fecha del lunes (00:00 UTC) de la semana de `confirm_time` |
+| `duration_bin` | Tramo de `duration`, de 0 a 29 (abajo) |
+| `net_bin` | Tramo de `net_duration`, de 0 a 29; **−1 si `net_duration` es nula** |
+| `events` | Eventos de esa combinación |
+| `duration_sum_us` | Suma de sus `duration`, en µs |
+| `net_duration_sum_us` | Suma de sus `net_duration`, en µs (0 en las filas con `net_bin` −1) |
+
+`weekly_phase.parquet`, una fila por (θ, semana, fase, `span_bin`) con al menos un
+evento:
+
+| Columna | Qué es |
+|---|---|
+| `theta`, `week` | Como arriba |
+| `phase` | `c` (confirmación: todos los eventos) u `os` (overshoot: solo los eventos con overshoot) |
+| `span_bin` | Tramo de `c_span` (fase `c`) o de `os_span` (fase `os`), de 0 a 29 |
+| `events` | Eventos de esa combinación |
+| `span_sum_us` | Suma de sus `c_span` u `os_span`, en µs |
+
+`files.parquet`, una fila por (θ, mes) de L2 leído, también el que tiene cero
+eventos:
+
+| Columna | Qué es |
+|---|---|
+| `theta` | El umbral |
+| `year`, `month` | Los del archivo, no los de los eventos |
+| `events`, `no_os` | Eventos del archivo y, de ellos, sin overshoot |
+| `net_null` | Eventos con `net_duration` nula (sin fila de `summaries` o de `path`) |
+| `touched` | Eventos con descuento mayor que cero (`duration − net_duration` > 0) |
+| `discount_sum_us` | Σ de `duration − net_duration` de los eventos con `net_duration` no nula, en µs |
+
+Los 30 tramos son los del censo de L2 y valen para los tres tipos de tramo, con el
+borde inferior incluido (60 s exactos van al tramo que empieza en 60): 0,001;
+0,01; 0,1; 1; 2; 5; 10; 20; 30; 60; 120; 180; 300; 600; 900; 1 800; 3 600; 7 200;
+14 400; 28 800; 43 200; 86 400; 172 800; 259 200; 604 800; 1 209 600; 2 592 000;
+5 184 000; 7 776 000 s. El 0 es «menos de 1 ms» y el 29, «90 días o más». Los
+bordes también están en `meta.json` (`duration_edges_s`).
+
+`meta.json` trae: `script`, `ops_tools_version`, `execution`, `date`, la serie,
+`sample`, `months` (rango), `thetas` (el catálogo) y `thetas_read`,
+`duration_edges_s`, `silence_us` (10 000 000), `files_read`, `events`, `tables`
+(filas y totales de cada tabla), `net_missing_inputs` (los (θ, mes) leídos a los
+que les faltaba `summaries.parquet` o `path.parquet`, con cuál; todos sus eventos
+cuentan en `net_null`) y `missing_files` (los (θ, mes) sin `events.parquet` o
+ilegibles, con su motivo).
+
+### Cómo leer el resultado
+
+El script comprueba antes de escribir `meta.json` que las tres tablas sumen lo
+mismo: eventos leídos = Σ `events` de `weekly_net` = Σ `events` de `files` = Σ
+`events` de la fase `c` de `weekly_phase`; Σ `events` de la fase `os` = eventos
+− `no_os`; Σ `net_null` de `files` = Σ `events` de `weekly_net` con `net_bin` −1;
+Σ `span_sum_us` de las dos fases = Σ `duration_sum_us` de `weekly_net`; y
+`discount_sum_us` = Σ `duration` − Σ `net_duration` de los eventos con
+`net_duration`. Si algo no cuadra, no escribe la ficha y sale con 1. Contra las
+otras sondas:
+
+- `files` debe igualar a `files` del censo de L2 (ITSC-436) en `events` y `no_os`,
+  en todas las celdas (θ, año, mes).
+- `weekly_net` sumada sobre `net_bin` debe igualar a `weekly_duration` del censo de
+  L2 (sumada sobre `has_os`) en `events` y `duration_sum_us`, celda por celda
+  (θ, semana, `duration_bin`).
+- La suma de `discount_sum_us` de todo el histórico debe ser casi la misma en
+  todos los θ: el silencio es de los ticks, no del umbral. Solo difiere por los
+  eventos del principio y del final. Si no, mira `net_null` y `net_missing_inputs`.
+
+### Memoria
+
+`summaries` y `path` tienen las mismas filas y los mismos row groups que
+`events` (contrato de datos), pero el script no lo supone: avanza por cada
+archivo con un cursor y une por clave. Un lector tiene a lo sumo unos pocos row
+groups de columnas angostas; un archivo deja solo sus conteos (unas cuantas
+semanas y tramos). El hilo principal los suma por θ y, al cerrarlo, los pasa a
+columnas Arrow: lo que sobrevive hasta escribir es la salida misma. No importa
+ninguna capa y lee cada archivo por su ruta completa (la trampa del 403 por
+prefijo, en el [runbook de operación de L3](operacion-l3.md)).
+
+En local: `uv run layers/ops_tools/scripts/l3_duration_census.py --catalog
+<thetas.yaml> --events-root <raíz L2 hive> --l3-root <raíz L3 hive>
+--analysis-root /tmp/analysis`.
+
 ## Señales de la ventana útil de umbrales por θ y día, sumables (ITSC-438)
 
 `layers/ops_tools/scripts/l2_window_daily.py` mide las mismas señales que
