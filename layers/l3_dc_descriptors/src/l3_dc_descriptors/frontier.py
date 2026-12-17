@@ -56,8 +56,12 @@ from dc_frames import FramesError, FramesInputError, family_path, l2_path
 from dc_frames.lake import Month, month_of, month_ordinal
 from pyutils import resolve_fs
 
+from l3_dc_descriptors.extended import BREAKEVEN_FILE, breakeven_path, breakeven_prefix
 from l3_dc_descriptors.l2 import CARRY_OVER, EVENTS
 from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
+    BREAKEVEN_SCHEMA,
+    BREAKEVEN_STATE_VERSION,
     FAMILY,
     FIT_FAMILY,
     FIT_SCHEMA,
@@ -91,6 +95,7 @@ _CONTRACTS = MappingProxyType(
         PATH_FAMILY: (PATH_SCHEMA, PATH_STATE_VERSION),
         FIT_FAMILY: (FIT_SCHEMA, FIT_STATE_VERSION),
         SPECTRUM_FAMILY: (SPECTRUM_SCHEMA, SPECTRUM_STATE_VERSION),
+        BREAKEVEN_FAMILY: (BREAKEVEN_SCHEMA, BREAKEVEN_STATE_VERSION),
     }
 )
 
@@ -116,17 +121,23 @@ def theta_text(theta: int) -> str:
 
 
 def list_partitions(
-    root: str, key: tuple[str, str, str], names: Iterable[str]
+    root: str,
+    key: tuple[str, str, str],
+    names: Iterable[str],
+    cost: str | None = None,
 ) -> Listing:
     """Los archivos `names` de cada partición `theta/year/month` del activo bajo `root`.
 
     Incluye todos los θ que hay en el lago, también los que ya no están en el catálogo.
-    No valida el contenido: solo dice qué archivos existen.
+    No valida el contenido: solo dice qué archivos existen. Con `cost` (la raíz de L2e), solo
+    los del directorio `cost=<c>`: otro costo es otro conjunto de archivos.
     """
     wanted = set(names)
     provider, market, asset = key
     prefix = (
         f"{str(root).rstrip('/')}/provider={provider}/market={market}/asset={asset}"
+        if cost is None
+        else breakeven_prefix(root, key, cost)
     )
     fs, resolved = resolve_fs(prefix)
     selector = pafs.FileSelector(resolved, recursive=True, allow_not_found=True)
@@ -151,6 +162,11 @@ def list_summaries(
 ) -> Listing:
     """Los archivos de la `family` de cada partición (por defecto `summaries.parquet`)."""
     return list_partitions(summaries_root, key, [family_file(family)])
+
+
+def list_breakeven(root: str, key: tuple[str, str, str], cost: str) -> Listing:
+    """Los `breakeven.parquet` de cada partición del costo `cost` bajo la raíz de L2e."""
+    return list_partitions(root, key, [BREAKEVEN_FILE], cost)
 
 
 def list_l2(events_root: str, key: tuple[str, str, str]) -> Listing:
@@ -335,20 +351,28 @@ def invalid_reason(
     month: Month,
     family: str = FAMILY,
     reader: FooterReader | None = None,
+    family_root: str | None = None,
+    cost: str | None = None,
 ) -> str | None:
     """Por qué el archivo de la `family` de `(θ, mes)` no es una frontera válida, o `None`.
 
     Lee solo los pies del archivo de la familia y de `events.parquet` del mes. Con el `reader`
     de la corrida comparte el sistema de archivos y el pie de `events.parquet` (ver
-    `FooterReader`); sin él, lee todo por su cuenta.
+    `FooterReader`); sin él, lee todo por su cuenta. `breakeven` vive en su propia raíz
+    (`family_root`) bajo `cost=<c>`, y su pie debe declarar ese mismo `cost`.
     """
     reader = FooterReader(share_events=False) if reader is None else reader
     expected, version_wanted = _CONTRACTS[family]
     text = theta_text(theta)
-    path = family_path(summaries_root, key, text, month, family)
+    if family == BREAKEVEN_FAMILY:
+        root = str(family_root)
+        path = breakeven_path(root, key, str(cost), text, month)
+    else:
+        root = summaries_root
+        path = family_path(summaries_root, key, text, month, family)
     events = l2_path(events_root, key, text, month)
     try:
-        meta = reader.read_footer(summaries_root, path, "la familia")
+        meta = reader.read_footer(root, path, "la familia")
         # Antes de cualquier comprobación, como siempre: si L2 no se lee, eso manda.
         skeleton = reader.event_rows(events_root, events)
         if isinstance(skeleton, str):
@@ -360,6 +384,11 @@ def invalid_reason(
         if version != version_wanted.encode():
             got = version.decode() if version else None
             return f"state_version {got} y la imagen es {version_wanted}"
+        if family == BREAKEVEN_FAMILY:
+            declared = (schema.metadata or {}).get(b"cost")
+            if declared != str(cost).encode():
+                got = declared.decode() if declared else None
+                return f"cost {got} y la corrida es {cost}"
         wanted = Decimal(theta).scaleb(-THETA_DIGITS)
         index = schema.get_field_index("theta")
         for i in range(meta.num_row_groups):
@@ -447,6 +476,8 @@ def _scan_all(
     family: str,
     workers: int,
     reader: FooterReader,
+    family_root: str | None = None,
+    cost: str | None = None,
 ) -> dict[int, Frontier]:
     """Verifica cada mes de la serie contigua de cada θ; la frontera es el fin de su prefijo válido.
 
@@ -469,7 +500,15 @@ def _scan_all(
     def check(task: tuple[int, int]) -> str | None:
         theta, n = task
         return invalid_reason(
-            summaries_root, events_root, key, theta, month_of(n), family, reader
+            summaries_root,
+            events_root,
+            key,
+            theta,
+            month_of(n),
+            family,
+            reader,
+            family_root,
+            cost,
         )
 
     problems = _run_checks(check, tasks, workers)
@@ -499,6 +538,8 @@ def scan_frontiers(
     summaries: Listing | None = None,
     workers: int | None = None,
     reader: FooterReader | None = None,
+    family_root: str | None = None,
+    cost: str | None = None,
 ) -> dict[int, Frontier]:
     """La frontera de cada θ con lo que su verificación encontró (`frontiers` solo da el ordinal).
 
@@ -512,6 +553,10 @@ def scan_frontiers(
     El `reader` es el de la corrida (ver `FooterReader`): quien llama puede pasarlo para leer
     después cuántos pies se pidieron de verdad (`opened`). Sin él se crea uno, que comparte el
     pie de `events.parquet` solo si la familia no es S (en S nadie lo pide dos veces).
+
+    `breakeven` (L2e) pide además `family_root`, su raíz propia, y `cost` (el texto de 8
+    decimales): `listed` son sus archivos de ese costo (`list_breakeven`) y la frontera es por
+    `(cost, θ)`. Su techo es el de S, como en las demás familias.
     """
     workers = DEFAULT_FRONTIER_WORKERS if workers is None else workers
     if workers < 1:
@@ -522,10 +567,22 @@ def scan_frontiers(
     if reader.connections is None:
         # Ningún lector espera por una conexión: el grupo del cliente de GCS es de su tamaño.
         reader.connections = workers
+    if family == BREAKEVEN_FAMILY and (family_root is None or cost is None):
+        raise ValueError(f"la frontera de {family!r} necesita su raíz y su cost")
     thetas = list(thetas)
     start = month_ordinal(series_start)
     own = _scan_all(
-        thetas, listed, start, summaries_root, events_root, key, family, workers, reader
+        thetas,
+        listed,
+        start,
+        summaries_root,
+        events_root,
+        key,
+        family,
+        workers,
+        reader,
+        family_root,
+        cost,
     )
     if family == FAMILY:
         return own

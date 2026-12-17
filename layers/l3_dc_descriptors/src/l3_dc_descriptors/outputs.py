@@ -21,7 +21,7 @@ from dc_frames import FamilySkeletonMismatch, FamilyWriter
 from dc_frames.lake import Month
 
 from l3_dc_descriptors import native
-from l3_dc_descriptors.errors import SkeletonMismatch
+from l3_dc_descriptors.errors import BreakevenMismatch, SkeletonMismatch
 from l3_dc_descriptors.schema import FAMILY
 from l3_dc_descriptors.timing import BusyClock
 
@@ -60,8 +60,12 @@ class SealedWriters:
         month: Month,
         clock: BusyClock,
         family: str = FAMILY,
+        verifiers: Sequence | None = None,
     ) -> None:
         self._family = family
+        # Por θ, quien verifica cada row group sellado contra L2 antes de escribirlo (`breakeven`):
+        # un objeto con `verify(índice, batch) → detalle | None`; `None` si la familia no verifica.
+        self._verifiers = verifiers or [None] * len(writers)
         self._pool = pool
         self._writers = writers
         self._thetas = thetas
@@ -150,9 +154,14 @@ class SealedWriters:
     def _write(self, position: int, sealed: tuple) -> None:
         try:
             with self._clock.busy():
-                _, _, batch = native.to_batch(
+                _, index, batch = native.to_batch(
                     self._thetas[position], sealed, self._family
                 )
+                verifier = self._verifiers[position]
+                if verifier is not None and (
+                    detail := verifier.verify(index, batch)
+                ):
+                    raise BreakevenMismatch(self._texts[position], self._month, detail)
                 self._writers[position].write_row_group(batch)
             self._over[position].extend(native.over_budget(sealed))
         except FamilySkeletonMismatch as error:

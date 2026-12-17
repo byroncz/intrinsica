@@ -145,6 +145,8 @@ def _process_unit(
                 lot_events=ctx.lot_events,
                 meta_workers=ctx.meta_workers,
                 family=ctx.family,
+                extended_root=ctx.extended_root,
+                cost=ctx.cost,
             )
     except SummarizeError as error:
         found = findings.from_error(ctx, unit, error)

@@ -53,6 +53,10 @@ class RunContext:
     summaries_root: str | Path
     dq_root: str | Path
     family: str = FAMILY
+    # Solo de `breakeven` (L2e): `cost` como texto de 8 decimales (`"0.00200000"`) y la raíz propia
+    # donde cuelga su archivo (`--extended-root` o `L2E_ROOT`). Las demás familias los dejan en `None`.
+    cost: str | None = None
+    extended_root: str | Path | None = None
     # `L3_PROFILE=1`: la unidad corre bajo cProfile y emite `unit_profile`.
     profile: bool = False
     # `L3_THREADS`, `L3_READERS`, `L3_INFLIGHT`, `L3_WRITERS`, `L3_ENGINE_THREADS` y

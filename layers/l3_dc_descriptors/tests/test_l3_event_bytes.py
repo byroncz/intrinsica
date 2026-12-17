@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 from l3_dc_descriptors import native, summarize
 from l3_dc_descriptors.boundaries import BOUNDARY_ROW_BYTES
-from l3_dc_descriptors.schema import FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY
+from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
+    FAMILY,
+    FIT_FAMILY,
+    PATH_FAMILY,
+    SPECTRUM_FAMILY,
+)
 
 ENGINE_RS = (
     Path(__file__).parents[3] / "shared" / "dc_descriptors" / "src" / "engine.rs"
@@ -32,6 +38,9 @@ def test_the_constants_are_the_sizes_the_rust_test_pins():
     assert summarize.FIT_STATE_BYTES == rust_size("Partial<FitAcc>") == 672
     assert summarize.PATH_STATE_BYTES == rust_size("Run") == 272
     assert summarize.SPECTRUM_STATE_BYTES == rust_size("SpectrumRun") == 120
+    # `breakeven` (L2e): el estado de un tramo suelto de un evento es una `BreakevenRun` (64 B de
+    # `BreakevenAcc` más los ordinales de la corrida).
+    assert summarize.BREAKEVEN_STATE_BYTES == rust_size("BreakevenRun") == 80
     # Cada retorno guardado es un `f32`.
     assert summarize.SPECTRUM_RETURN_BYTES == rust_size("f32") == 4
 
@@ -51,7 +60,9 @@ def test_each_family_pays_its_state_plus_the_boundary_row():
         FIT_FAMILY: rust_size("Partial<FitAcc>") + BOUNDARY_ROW_BYTES,
         PATH_FAMILY: rust_size("Run") + BOUNDARY_ROW_BYTES,
         SPECTRUM_FAMILY: rust_size("SpectrumRun") + BOUNDARY_ROW_BYTES,
+        BREAKEVEN_FAMILY: rust_size("BreakevenRun") + BOUNDARY_ROW_BYTES,
     }
+    assert summarize.EVENT_BYTES[BREAKEVEN_FAMILY] == 177
     assert summarize.EVENT_BYTES[FIT_FAMILY] == 769
     assert summarize.EVENT_BYTES[PATH_FAMILY] == 369
     assert summarize.EVENT_BYTES[SPECTRUM_FAMILY] == 217
@@ -76,7 +87,7 @@ class FakeFeed:
     ahead = 0
 
 
-@pytest.mark.parametrize("family", [FAMILY, FIT_FAMILY, PATH_FAMILY])
+@pytest.mark.parametrize("family", [FAMILY, FIT_FAMILY, PATH_FAMILY, BREAKEVEN_FAMILY])
 def test_unclosed_charges_the_figure_of_the_family(family):
     events, held = summarize._unclosed(FakeEngine(), [FakeFeed()], family)
     assert events == 1000
@@ -108,6 +119,6 @@ def test_the_budget_bounds_the_returns_of_one_event_at_80_mb():
 
 def test_unclosed_charges_the_boundaries_ahead_at_97_bytes_in_every_family():
     feed = types.SimpleNamespace(position=0, delivered=1000, ahead=400)
-    for family in (FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY):
+    for family in (FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY, BREAKEVEN_FAMILY):
         _, held = summarize._unclosed(FakeEngine(), [feed], family)
         assert held == 600 * summarize.EVENT_BYTES[family] + 400 * BOUNDARY_ROW_BYTES

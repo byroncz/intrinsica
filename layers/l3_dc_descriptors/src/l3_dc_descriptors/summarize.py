@@ -108,6 +108,7 @@ from l3_dc_descriptors.boundaries import (
 )
 from l3_dc_descriptors.cpu import cpu_limit
 from l3_dc_descriptors.errors import L2StateInconsistent, SkeletonMismatch, month_text
+from l3_dc_descriptors.extended import BreakevenEvents, breakeven_path
 from l3_dc_descriptors.frontier import row_group_sizes
 from l3_dc_descriptors.l2 import (
     EVENTS,
@@ -123,6 +124,9 @@ from l3_dc_descriptors.reconcile import (
     reconcile,
 )
 from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
+    BREAKEVEN_SCHEMA,
+    BREAKEVEN_STATE_VERSION,
     FAMILY,
     FIT_FAMILY,
     FIT_SCHEMA,
@@ -140,6 +144,8 @@ from l3_dc_descriptors.schema import (
     SPECTRUM_WINDOW,
     STATE_VERSION,
     SUMMARIES_SCHEMA,
+    cost_scaled,
+    cost_text,
 )
 from l3_dc_descriptors.timing import Phases, Stage
 
@@ -188,16 +194,22 @@ PENDING_PER_WRITER = 3
 #    `SPECTRUM_RETURN_BYTES` (4 B, un `f32`) por cada retorno guardado en sus búferes
 #    (ADR-L3-19). Esa parte no es una constante: es `Engine.buffered_ticks()` y `_unclosed` la suma
 #    aparte; `EVENT_BYTES[spectrum]` es solo el costo fijo.
+#  - `breakeven` (L2e): una `BreakevenRun` (80 B: los 64 B de `BreakevenAcc` más los ordinales de la
+#    corrida), 177 B por evento abierto. Como T, guarda una por cada tramo suelto de un evento que cruza
+#    row groups: la cifra toma una por evento y es una cota inferior declarada. No crece con los ticks
+#    del evento: el estado es fijo por tramo.
 FIT_STATE_BYTES = 672
 PATH_STATE_BYTES = 272
 SPECTRUM_STATE_BYTES = 120
 SPECTRUM_RETURN_BYTES = 4
+BREAKEVEN_STATE_BYTES = 80
 EVENT_BYTES = MappingProxyType(
     {
         FAMILY: sum(width for _, width, _ in native.ENGINE_SCHEMA) + BOUNDARY_ROW_BYTES,
         FIT_FAMILY: FIT_STATE_BYTES + BOUNDARY_ROW_BYTES,
         PATH_FAMILY: PATH_STATE_BYTES + BOUNDARY_ROW_BYTES,
         SPECTRUM_FAMILY: SPECTRUM_STATE_BYTES + BOUNDARY_ROW_BYTES,
+        BREAKEVEN_FAMILY: BREAKEVEN_STATE_BYTES + BOUNDARY_ROW_BYTES,
     }
 )
 # Tope de bytes de eventos entregados al motor que aún no cerraron (ITSC-372): lo que la unidad
@@ -244,6 +256,8 @@ _OUTPUT = MappingProxyType(
                 }
             ),
         ),
+        # El `cost` de cada unidad se agrega al abrir el escritor: no es una constante.
+        BREAKEVEN_FAMILY: (BREAKEVEN_SCHEMA, BREAKEVEN_STATE_VERSION, None),
     }
 )
 
@@ -471,8 +485,12 @@ def _open_writer(
     skeleton: L2Events,
     family: str,
     budget_ticks: int = SPECTRUM_BUDGET_TICKS,
+    extended_root: str | None = None,
+    cost: str | None = None,
 ):
     """El `FamilyWriter` de la familia del θ, ya abierto (su temporal creado).
+
+    `breakeven` escribe en su raíz propia, bajo `cost=<c>`, y declara `cost` en el pie.
 
     El esqueleto en RAM es el mismo en las tres familias: `path.parquet` y `fit.parquet` repiten
     el de `summaries.parquet`, que repitió el de `events.parquet` al escribirse (la compuerta
@@ -482,8 +500,13 @@ def _open_writer(
     if family == SPECTRUM_FAMILY:
         # El presupuesto con que corre la unidad, que es el del archivo (decisión 7).
         metadata = MappingProxyType({**metadata, "budget_ticks": str(budget_ticks)})
+    if family == BREAKEVEN_FAMILY:
+        path = breakeven_path(str(extended_root), key, str(cost), text, month)
+        metadata = MappingProxyType({"cost": str(cost)})
+    else:
+        path = family_path(l3_root, key, text, month, family)
     writer = FamilyWriter(
-        family_path(l3_root, key, text, month, family),
+        path,
         schema,
         version,
         skeleton,
@@ -504,6 +527,7 @@ def _enter_theta(
     month: Month,
     theta: Decimal,
     text: str,
+    cost: int | None = None,
 ) -> _Input:
     """El primer tramo de la entrada de un θ: su `events.parquet`, abierto y en lectura.
 
@@ -518,7 +542,11 @@ def _enter_theta(
     try:
         with phases.frontier.task():
             check_types(item.file)
-            item.events = L2Events(item.file, theta)
+            item.events = (
+                L2Events(item.file, theta)
+                if cost is None
+                else BreakevenEvents(item.file, theta, cost)
+            )
             item.stream = BatchStream(item.file, pool, phases.read, tap=item.events.tap)
     except BaseException:
         item.file.close()
@@ -798,11 +826,18 @@ def summarize_month(
     lot_events: int | None = None,
     meta_workers: int | None = None,
     family: str = FAMILY,
+    extended_root: str | Path | None = None,
+    cost: Decimal | str | None = None,
 ) -> dict[Decimal, ThetaResult]:
     """Escribe el archivo de la `family` del mes para cada θ y devuelve lo que dejó de cada uno.
 
     `family` es `summaries` (S, `summaries.parquet`), `path` (T, `path.parquet`), `fit` (A,
-    `fit.parquet`) o `spectrum` (F, `spectrum.parquet`). T, A y F corren la misma pasada con su motor
+    `fit.parquet`), `spectrum` (F, `spectrum.parquet`) o `breakeven` (L2e, `breakeven.parquet`).
+    `breakeven` exige `cost` (`0 < cost < 1`, exacto a 8 decimales) y `extended_root`, su raíz propia
+    (`<raíz>/.../asset=<a>/cost=<c>/theta=<t>/...`); antes de leer nada se validan y se declara `cost`
+    en el pie del archivo. Cada row group sellado se verifica contra L2 antes de escribirse
+    (`BreakevenEvents.verify`): si falla, la unidad termina con `BreakevenMismatch` y no publica nada.
+    T, A y F corren la misma pasada con su motor
     (T con `SILENCE_US`; F con `SPECTRUM_BUDGET_TICKS`, que declara en los metadatos del archivo y
     cuyos eventos sobre el presupuesto deja en `ThetaResult.over_budget`; A, sin parámetros), repiten el esqueleto de `summaries.parquet` del mes, que debe existir (§7.3),
     y no concilian ticks: ya los conciliaba S.
@@ -867,6 +902,14 @@ def summarize_month(
         raise ValueError(f"familia {family!r}: debe ser una de {sorted(_OUTPUT)}")
     if lot_events is not None and lot_events < 0:
         raise ValueError(f"lot_events {lot_events} debe ser al menos 0")
+    if family == BREAKEVEN_FAMILY:
+        if cost is None or extended_root is None:
+            raise ValueError("breakeven exige cost y extended_root")
+        cost_units, cost_label = cost_scaled(cost), cost_text(cost)
+    elif cost is not None or extended_root is not None:
+        raise ValueError(f"cost y extended_root son solo de {BREAKEVEN_FAMILY!r}")
+    else:
+        cost_units = cost_label = None
     # T y A no concilian y su esqueleto es el de `summaries.parquet`; solo T lleva silencio.
     follows_summaries = family != FAMILY
     threads = _workers(threads, len(values))
@@ -907,7 +950,7 @@ def summarize_month(
             meta,
             stack,
             lambda i: _enter_theta(
-                pool, phases, l2_root, key, month, values[i], texts[i]
+                pool, phases, l2_root, key, month, values[i], texts[i], cost_units
             ),
             range(len(texts)),
         )
@@ -945,6 +988,8 @@ def summarize_month(
                 item.events,
                 family,
                 budget_ticks,
+                None if extended_root is None else str(extended_root),
+                cost_label,
             )
         # El motor pide los tamaños de row group de los 50 θ, que están en el pie de sus
         # `events.parquet`: no necesita los escritores abiertos.
@@ -956,6 +1001,7 @@ def summarize_month(
             family,
             SILENCE_US if family == PATH_FAMILY else 0,
             budget_ticks,
+            cost_units or 0,
         )
         stack.callback(engine.close)
         phases.engine_build_s += time.perf_counter() - built
@@ -1006,6 +1052,7 @@ def summarize_month(
             month,
             phases.write,
             family,
+            [item.events if family == BREAKEVEN_FAMILY else None for item in inputs],
         )
         stack.callback(sink.stop)
         collector = stack.enter_context(Collector(engine, sink))

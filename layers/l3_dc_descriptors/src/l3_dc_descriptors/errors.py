@@ -182,3 +182,19 @@ class SkeletonMismatch(SummarizeError):
                 "detail": detail,
             },
         )
+
+
+class BreakevenMismatch(SummarizeError):
+    """Lo que el motor selló en `breakeven` no cumple las invariantes del contrato contra L2.
+
+    Es la verificación al escribir de la familia (TRD-L3 §7.2.4): la unidad termina con error y no
+    escribe el mes. No tiene `check_type` en §9.3, como `PhaseValueError`: aborta sin hallazgo
+    propio. `detail` dice qué row group, qué evento y qué invariante.
+    """
+
+    def __init__(self, theta: str, month: Month, detail: str) -> None:
+        super().__init__(
+            f"θ {theta}, {month_text(month)}: breakeven no cumple el contrato contra L2: "
+            f"{detail}",
+            {"theta": theta, "month": month_text(month), "detail": detail},
+        )
