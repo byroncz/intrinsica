@@ -2,11 +2,12 @@
 
 Motor de agregación de L3 (ITSC-358, [ADR-L3-16](../../docs/TRD/l3.md)): calcula los
 descriptores por evento DC sin pasar por el intérprete de Python. Python orquesta, Arrow
-transporta, Rust calcula. Tiene cuatro familias (`Config.family`): `summaries`
+transporta, Rust calcula. Tiene cinco familias (`Config.family`): `summaries`
 (`summaries.parquet`, la familia S), `path` (`path.parquet`, la familia T, ITSC-393,
 [ADR-L3-17](../../docs/TRD/l3.md)), `fit` (`fit.parquet`, la familia A, ITSC-399,
-[ADR-L3-18](../../docs/TRD/l3.md)) y `spectrum` (`spectrum.parquet`, la familia F, ITSC-412,
-[ADR-L3-19](../../docs/TRD/l3.md)).
+[ADR-L3-18](../../docs/TRD/l3.md)), `spectrum` (`spectrum.parquet`, la familia F, ITSC-412,
+[ADR-L3-19](../../docs/TRD/l3.md)) y `breakeven` (`breakeven.parquet`, la familia L2e, ITSC-440,
+[ADR-L3-20](../../docs/TRD/l3.md)).
 
 Es un crate sin libpython (`cargo test` no necesita Python). Los bindings viven en
 [`dc_pyo3`](../dc_pyo3/README.md) (`dc_pyo3.Engine`). Pertenece al workspace de Cargo; no
@@ -24,7 +25,7 @@ push(row group k) ──► cola de ítems (θ₀,k) (θ₁,k) … (θ₄₉,k) 
                       row group de salida lleno ──► sellado ──► pop_sealed()
 ```
 
-- **Familias.** El motor calcula una familia por instancia (`Config.family`). Las cuatro usan
+- **Familias.** El motor calcula una familia por instancia (`Config.family`). Las cinco usan
   los mismos ítems, casillas, ubicación de fronteras y sellado; cambian el acumulador, el
   cierre y las columnas de salida:
 
@@ -34,11 +35,15 @@ push(row group k) ──► cola de ítems (θ₀,k) (θ₁,k) … (θ₄₉,k) 
   | `Family::Path` | `path.parquet` | 14 (`PATH_COLUMNS`: la clave y T-01 a T-13) | corridas de row groups vecinos, fusión ordenada |
   | `Family::Fit` | `fit.parquet` | 10 (`FIT_COLUMNS`: la clave y A-01 a A-09) | uno por row group, en cualquier orden (momentos aditivos) |
   | `Family::Spectrum` | `spectrum.parquet` | 31 (`SPECTRUM_COLUMNS`: la clave, F-01 a F-04 con 7 por registro y `c_energy_loc` y `os_energy_loc`) | corridas de row groups vecinos, fusión ordenada (búfer de retornos) |
+  | `Family::Breakeven` | `breakeven.parquet` | 5 (`BREAKEVEN_COLUMNS`: la clave, `be_reached` y `be_price`, `be_time`, `be_agg_trade_id`) | uno por row group, en cualquier orden (mínimo de tiempo) |
+
+  La familia L2e usa `Config.cost`, un entero en escala 10⁸ (`0,002` es `200_000`): el motor rechaza un valor
+  fuera de `0 < cost < 10⁸`. Las demás no lo usan.
 
   La familia T usa además `Config.silence_us` (µs): un hueco entre ticks de una fase cuenta
   como inactividad si es estrictamente mayor. S no lo usa. Los registros de T, sus fórmulas y
   su regla de nulos están en [`docs/data-contracts.md`](../../docs/data-contracts.md) y en
-  TRD-L3 §7.2.1. Los de A, en el mismo documento y en TRD-L3 §7.2.2; los de F, en §7.2.3.
+  TRD-L3 §7.2.1. Los de A, en el mismo documento y en TRD-L3 §7.2.2; los de F, en §7.2.3; los de L2e, en §7.2.4.
 
 - **Fronteras.** `push_boundaries` agrega un lote de filas de L2 de un θ detrás de los
   anteriores, antes o después de empezar los `push`. El lote de un evento debe llegar antes
@@ -149,6 +154,21 @@ push(row group k) ──► cola de ítems (θ₀,k) (θ₁,k) … (θ₄₉,k) 
   con la regla de nulos del contrato. Solo comprueba lo que necesita para no producir
   `±inf` ni `NaN` y para que `c_tortuosity ≥ 1` valga: dirección, anclas positivas del lado
   que la dirección dice y niveles alcanzados; los invariantes de §7.2 contra L2 son de S.
+- **Punto de equilibrio de L2e.** La familia L2e (`src/breakeven.rs`, ADR-L3-20) halla, por evento,
+  el primer tick del overshoot (`C < id ≤ E`) que alcanza el nivel `confirm_price × (1 ± cost)`.
+  Recorre solo el overshoot, en enteros (`price · 10⁸` contra `confirm_price · (10⁸ ± cost)` en
+  `i128`, sin redondeo) y guarda por tramo un `BreakevenAcc` de **64 B** que no crece con los ticks
+  (`size_of`, fijado por una prueba de `engine.rs`; 104 B con el `Partial` del almacén): `hit` (tiempo,
+  precio con signo e id del primer cruce), `low` (el menor tiempo del tramo con el mayor id de sus
+  ticks de ese tiempo) y `ticks`. La regla es la de la confirmación (ADR-L2-03): `be_time` es el del
+  primer candidato que cumple, `be_price` el menos favorable de los que cumplen en ese instante
+  (menor en un upturn, mayor en un downturn) y `be_agg_trade_id` el id más alto de **todos** los
+  candidatos del instante. `merge` es asociativo y conmutativo (mínimo de tiempo; con el mismo
+  tiempo, precio con signo menor e id mayor); `low` cubre el instante partido entre dos row groups
+  (un tramo sin cruce que empieza con ticks del mismo tiempo aporta su id al grupo). Un evento con
+  `direction` fuera de ±1 o `confirm_price ≤ 0` es un error de L2 al cerrar. `be_reached` sale como
+  `int64` de 0 o 1 (el motor no empaqueta bits). Se mide con
+  `FAMILY=breakeven OVERSHOOT_MAX=2000 cargo run --release -p dc_descriptors --example bench_engine`.
 - **Cierre de S.** Al completarse, un evento verifica las cantidades de las fases y los siete
   invariantes de TRD-L3 §7.2 contra su fila de L2, en el orden de `build_row`; un fallo
   trae el campo y los valores del hallazgo `l2_state_inconsistent`. El invariante 8

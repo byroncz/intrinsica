@@ -2,7 +2,8 @@
 //! --example bench_engine -- [ticks] [row_group] [thetas] [hilos...]`.
 //!
 //! Imprime, por número de hilos, la pared, los ns por tick y θ y la fracción de la cola. La
-//! variable de entorno `FAMILY` (`summaries`, `path` o `fit`) elige la familia.
+//! variable de entorno `OVERSHOOT_MAX` (por defecto 6) fija el largo máximo del overshoot de cada
+//! evento y `FAMILY` (`summaries`, `path`, `fit` o `breakeven`) elige la familia.
 #[path = "../tests/common/mod.rs"]
 mod common;
 
@@ -21,10 +22,14 @@ fn main() {
         vec![1, 2, 4]
     };
 
+    let overshoot_max = std::env::var("OVERSHOOT_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6u64);
     let mut rng = Rng::new(42);
     let mut series = Series::random(&mut rng, ticks, false);
     let events: Vec<_> = (0..thetas)
-        .map(|t| events(&mut rng, &mut series, 1 + (t as u64 % 5), 50))
+        .map(|t| events_with(&mut rng, &mut series, 1 + (t as u64 % 5), 50, overshoot_max))
         .collect();
     let sizes: Vec<_> = events
         .iter()
@@ -35,16 +40,20 @@ fn main() {
         .map(|k| (k * row_group, ((k + 1) * row_group).min(ticks)))
         .collect();
     let total: usize = events.iter().map(Vec::len).sum();
+    let overshoot_ticks: usize = events.iter().flatten().map(|e| e.e - e.c).sum();
+    let event_ticks: usize = events.iter().flatten().map(|e| e.e - e.r).sum();
     println!(
         "{ticks} ticks, {} row groups, {thetas} θ, {total} eventos",
         bounds.len()
     );
+    println!("ticks de eventos (R, E]: {event_ticks}; del overshoot (C, E]: {overshoot_ticks}");
 
     for threads in threads {
         // Las filas de L2 se arman antes de medir: aquí solo cuenta el motor.
         let family = match std::env::var("FAMILY").as_deref() {
             Ok("path") => dc_descriptors::Family::Path,
             Ok("fit") => dc_descriptors::Family::Fit,
+            Ok("breakeven") => dc_descriptors::Family::Breakeven,
             _ => dc_descriptors::Family::Summaries,
         };
         let engine = engine_of(family, threads, &sizes);
