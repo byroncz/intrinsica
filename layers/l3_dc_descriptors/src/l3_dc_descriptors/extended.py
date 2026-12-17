@@ -7,8 +7,8 @@ partición de L2 y de L3 (`theta=<t>/year=YYYY/month=MM/`); lo que cambia es el 
 
 `BreakevenEvents` es el esqueleto de la familia (el de `summaries.parquet`, que repite el de
 `events.parquet`) y, además, **la verificación al escribir**: mientras lee `events.parquet` anota,
-por row group, las columnas de L2 que las invariantes necesitan (57 B por evento, solo hasta que el
-row group sellado se escribe) y `verify` comprueba contra ellas lo que el motor selló. La
+por row group, las columnas de L2 que las invariantes necesitan (`BREAKEVEN_VERIFY_BYTES`, 49 B por
+evento, solo hasta que el row group sellado se escribe; `summarize._unclosed` los cobra) y `verify` comprueba contra ellas lo que el motor selló. La
 aritmética de la regla del cruce no se repite aquí: se comprueba que el resultado cumple las
 invariantes del contrato (TRD-L3 §7.2.4), que es lo que una pasada independiente puede afirmar
 sin recorrer los ticks.
@@ -25,6 +25,9 @@ from l3_dc_descriptors.boundaries import L2Events
 from l3_dc_descriptors.schema import COST_SCALE
 
 BREAKEVEN_FILE = "breakeven.parquet"
+# Lo que `BreakevenEvents.tap` guarda por evento: cuatro `int64` (ids y tiempos), un `int8` (la
+# dirección) y dos `int64` (las palabras bajas de los dos precios): 4·8 + 1 + 2·8 = 49 B.
+BREAKEVEN_VERIFY_BYTES = 49
 # La parte del nivel que no cabe en `float64` sin perder bits: dentro de esta distancia relativa el
 # nivel se decide en enteros exactos. Los precios son enteros de escala 10⁸ menores que 10¹⁸ y el
 # producto llega a 2·10²⁶, que ni `int64` ni `float64` guardan sin redondeo.
@@ -82,9 +85,10 @@ class BreakevenEvents(L2Events):
     """`L2Events` que además guarda lo que `verify` necesita de cada row group.
 
     Por evento: los ids y los tiempos de confirmación y extremo, la dirección y los dos precios
-    (57 B). Se guarda al completarse el row group de L2 y se suelta en `verify`, que el escritor
-    llama con el row group sellado: lo retenido son los row groups leídos y aún sin escribir, el
-    mismo tope que el de la huella del esqueleto.
+    (`BREAKEVEN_VERIFY_BYTES`, 49 B). Se guarda al completarse el row group de L2 y se suelta en
+    `verify`, que el escritor llama con el row group sellado: lo retenido son los row groups leídos
+    y aún sin escribir, y `summarize._unclosed` lo suma a la cuenta de `inflight_bytes`. No es el
+    tope del esqueleto: `L2Events._done` guarda un digest de 32 B por row group, no por evento.
     """
 
     def __init__(self, file, theta, cost: int) -> None:

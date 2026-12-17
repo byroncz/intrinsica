@@ -75,7 +75,11 @@ fija), así que un evento de S que cruza row groups pesa más de 240 B. La cifra
 | `fit` (A) | 672 B (`Partial<FitAcc>`) | 97 B | **769 B** | 1,0 M de eventos | ≈ 769 MB |
 | `path` (T) | 272 B (una `Run`) | 97 B | **369 B** (cota inferior) | 2,2 M de eventos | ≈ 369 MB |
 | `spectrum` (F) | 120 B (una `SpectrumRun`) **más 4 B por retorno guardado** | 97 B | **217 B** más `4 × Engine.buffered_ticks()` | 3,7 M de eventos sin retornos | ≈ 217 MB más 4 MB por millón de retornos |
-| `breakeven` (L2e) | 80 B (una `BreakevenRun`: los 64 B de `BreakevenAcc` más los ordinales de la corrida) | 97 B | **177 B** (cota inferior) | 4,5 M de eventos | ≈ 177 MB |
+| `breakeven` (L2e) | 80 B (una `BreakevenRun`: los 64 B de `BreakevenAcc` más los ordinales de la corrida) | 97 B | **177 B** (cota inferior) más 49 B de verificación por evento = **226 B** | 3,6 M de eventos | ≈ 226 MB |
+
+L2e guarda además, por evento, las columnas de L2 que `BreakevenEvents.verify` necesita (`BREAKEVEN_VERIFY_BYTES`,
+49 B: cuatro `int64`, un `int8` y dos `int64`); `summarize._unclosed` los suma a cada evento, con casilla o `ahead`,
+y por eso la fila de `breakeven` cuenta 226 B por evento.
 
 F (ITSC-412, ADR-L3-19) es la única familia cuyo estado crece con los ticks del evento abierto: guarda los
 retornos de sus fases hasta cerrarlo (`f32`, 4 B cada uno), con un tope de 130 M de ticks por evento (520 MB por evento en el peor caso, sumando sus dos fases).
@@ -279,8 +283,9 @@ si llegó, `confirm_agg_trade_id < be_agg_trade_id ≤ extreme_agg_trade_id`, `c
 extreme_time` y `be_price` cumple el nivel sin pasar de `extreme_price`; y que las tres `be_*` nulables son
 nulas si y solo si `be_reached` es falso. El nivel se decide en enteros exactos (el `float64` solo descarta
 lo claro). Si algo falla, la unidad termina con `BreakevenMismatch` (código 1, sin hallazgo propio) y no
-publica ningún archivo del mes. Anotar las columnas de L2 cuesta 57 B por evento de un row group leído y
-aún no escrito, el mismo tope de la huella del esqueleto. `summaries_summary` y `unit_timing` llevan
+publica ningún archivo del mes. Anotar las columnas de L2 cuesta 49 B por evento de un row group leído y
+aún no escrito (`BREAKEVEN_VERIFY_BYTES`); `_unclosed` los suma a la compuerta `inflight_bytes`, también
+los de los eventos `ahead`. No es la huella del esqueleto, que guarda 32 B por row group. `summaries_summary` y `unit_timing` llevan
 `family` y `cost`. `tests/test_l3_breakeven.py` y la referencia `tests/beref.py` prueban el motor por los
 bindings ([ADR-L3-20](../../docs/TRD/l3.md)); `tests/test_l3_breakeven_family.py`, la conexión a la capa.
 

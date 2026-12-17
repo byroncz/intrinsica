@@ -108,7 +108,11 @@ from l3_dc_descriptors.boundaries import (
 )
 from l3_dc_descriptors.cpu import cpu_limit
 from l3_dc_descriptors.errors import L2StateInconsistent, SkeletonMismatch, month_text
-from l3_dc_descriptors.extended import BreakevenEvents, breakeven_path
+from l3_dc_descriptors.extended import (
+    BREAKEVEN_VERIFY_BYTES,
+    BreakevenEvents,
+    breakeven_path,
+)
 from l3_dc_descriptors.frontier import row_group_sizes
 from l3_dc_descriptors.l2 import (
     EVENTS,
@@ -197,7 +201,8 @@ PENDING_PER_WRITER = 3
 #  - `breakeven` (L2e): una `BreakevenRun` (80 B: los 64 B de `BreakevenAcc` más los ordinales de la
 #    corrida), 177 B por evento abierto. Como T, guarda una por cada tramo suelto de un evento que cruza
 #    row groups: la cifra toma una por evento y es una cota inferior declarada. No crece con los ticks
-#    del evento: el estado es fijo por tramo.
+#    del evento: el estado es fijo por tramo. `_unclosed` suma aparte `BREAKEVEN_VERIFY_BYTES` (49 B) por
+#    evento, lo que la verificación anota de L2; `EVENT_BYTES[breakeven]` es solo el costo del motor.
 FIT_STATE_BYTES = 672
 PATH_STATE_BYTES = 272
 SPECTRUM_STATE_BYTES = 120
@@ -653,7 +658,8 @@ def _unclosed(
     (`Engine.needed`), por θ. Los que `cover` entregó por delante del último row group
     empujado (`BoundaryFeed.ahead`) no tienen casilla todavía y cuestan solo sus fronteras
     (`BOUNDARY_ROW_BYTES`, 97 B); el resto, `EVENT_BYTES[family]` (337 B en S, 769 B en A, 369 B en T,
-    que es cota inferior, y 217 B en F: ver `EVENT_BYTES`). En F se suman además los retornos que el
+    que es cota inferior, y 217 B en F: ver `EVENT_BYTES`). En L2e (177 B) se suman además 49 B por evento,
+    con casilla o `ahead` (`BREAKEVEN_VERIFY_BYTES`: lo que anota la verificación). En F se suman además los retornos que el
     motor tiene en sus búferes, 4 B cada uno (`Engine.buffered_ticks`, ADR-L3-19). Cota superior de
     lo abierto en S y A.
     """
@@ -665,6 +671,9 @@ def _unclosed(
     held = (events - ahead) * EVENT_BYTES[family] + ahead * BOUNDARY_ROW_BYTES
     if family == SPECTRUM_FAMILY:
         held += engine.buffered_ticks() * SPECTRUM_RETURN_BYTES
+    elif family == BREAKEVEN_FAMILY:
+        # `BreakevenEvents.tap` anota 49 B por evento (también los `ahead`) hasta que se sella.
+        held += events * BREAKEVEN_VERIFY_BYTES
     return events, held
 
 

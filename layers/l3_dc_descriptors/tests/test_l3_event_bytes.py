@@ -7,12 +7,15 @@ demás, y además un costo por cada retorno que guarda: `Engine.buffered_ticks()
 """
 
 import re
+import threading
 import types
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from l3_dc_descriptors import native, summarize
-from l3_dc_descriptors.boundaries import BOUNDARY_ROW_BYTES
+from l3_dc_descriptors.boundaries import BOUNDARY_ROW_BYTES, L2Events
+from l3_dc_descriptors.extended import BREAKEVEN_VERIFY_BYTES, BreakevenEvents
 from l3_dc_descriptors.schema import (
     BREAKEVEN_FAMILY,
     FAMILY,
@@ -87,7 +90,7 @@ class FakeFeed:
     ahead = 0
 
 
-@pytest.mark.parametrize("family", [FAMILY, FIT_FAMILY, PATH_FAMILY, BREAKEVEN_FAMILY])
+@pytest.mark.parametrize("family", [FAMILY, FIT_FAMILY, PATH_FAMILY])
 def test_unclosed_charges_the_figure_of_the_family(family):
     events, held = summarize._unclosed(FakeEngine(), [FakeFeed()], family)
     assert events == 1000
@@ -119,6 +122,36 @@ def test_the_budget_bounds_the_returns_of_one_event_at_80_mb():
 
 def test_unclosed_charges_the_boundaries_ahead_at_97_bytes_in_every_family():
     feed = types.SimpleNamespace(position=0, delivered=1000, ahead=400)
-    for family in (FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY, BREAKEVEN_FAMILY):
+    for family in (FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY):
         _, held = summarize._unclosed(FakeEngine(), [feed], family)
         assert held == 600 * summarize.EVENT_BYTES[family] + 400 * BOUNDARY_ROW_BYTES
+
+
+def test_unclosed_charges_breakeven_the_verification_columns_of_every_event():
+    # La verificación anota 49 B por evento desde que lee el row group de L2, también de los `ahead`.
+    assert BREAKEVEN_VERIFY_BYTES == 4 * 8 + 1 + 2 * 8 == 49
+    events, held = summarize._unclosed(FakeEngine(), [FakeFeed()], BREAKEVEN_FAMILY)
+    assert events == 1000
+    assert held == 1000 * (177 + 49)
+    feed = types.SimpleNamespace(position=0, delivered=1000, ahead=400)
+    _, held = summarize._unclosed(FakeEngine(), [feed], BREAKEVEN_FAMILY)
+    assert held == 600 * 177 + 400 * BOUNDARY_ROW_BYTES + 1000 * 49
+
+
+def test_the_verification_figure_is_what_tap_keeps_per_event(monkeypatch):
+    columns = {
+        "confirm_agg_trade_id": pa.array([1, 2], pa.int64()),
+        "extreme_agg_trade_id": pa.array([3, 4], pa.int64()),
+        "confirm_time": pa.array([5, 6], pa.int64()),
+        "extreme_time": pa.array([7, 8], pa.int64()),
+        "direction": pa.array([1, -1], pa.int8()),
+        "confirm_price": pa.array([9, 10], pa.decimal128(38, 0)),
+        "extreme_price": pa.array([11, 12], pa.decimal128(38, 0)),
+    }
+    # Sin archivo de L2: solo se mira lo que `tap` anota, no el esqueleto que `L2Events.tap` arma.
+    monkeypatch.setattr(L2Events, "tap", lambda self, batch: batch)
+    events = BreakevenEvents.__new__(BreakevenEvents)
+    events._pieces, events._kept, events._keep_lock = [], {}, threading.Lock()
+    events._group_rows, events._seen, events._index = [2], 0, 0
+    events.tap(pa.record_batch(columns))
+    assert sum(c.itemsize for c in events._kept[0]) == BREAKEVEN_VERIFY_BYTES
