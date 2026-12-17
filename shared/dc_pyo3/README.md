@@ -105,6 +105,7 @@ engine = dc_pyo3.Engine(
     family="summaries",
     silence_us=0,
     budget_ticks=130_000_000,
+    cost=0,
 )
 engine.push_boundaries(theta, batch)  # por lotes, por delante de los row groups
 engine.needed(theta)  # primer evento del θ sin cerrar
@@ -121,12 +122,16 @@ stats = (
 engine.close()
 ```
 
-- `schema` son las columnas de datos de la familia (18 en `summaries`, 14 en `path`, 10 en `fit` y 31 en `spectrum`) como
+- `schema` son las columnas de datos de la familia (18 en `summaries`, 14 en `path`, 10 en `fit`, 31 en `spectrum` y 5 en `breakeven`) como
   `(nombre, bytes por valor, nulable)`; el motor las compara con las suyas y falla con
   `ValueError` si el esquema de la capa cambió. `family` es `"summaries"`, `"path"` (la
-  trayectoria, ADR-L3-17) `"fit"` (la forma, ADR-L3-18) o `"spectrum"` (la frecuencia, ADR-L3-19), `silence_us` el umbral de silencio de `path` en µs y
+  trayectoria, ADR-L3-17) `"fit"` (la forma, ADR-L3-18) `"spectrum"` (la frecuencia, ADR-L3-19) o `"breakeven"` (el punto de equilibrio, L2e), `silence_us` el umbral de silencio de `path` en µs y
   `budget_ticks` el presupuesto de `spectrum`: un evento con `extreme_agg_trade_id − reference_agg_trade_id` mayor no
   guarda retornos y su fila queda nula.
+  `cost` es el costo de `breakeven` como entero en escala 10⁸ (`0,002` es `200_000`): el motor lo rechaza con
+  `DescriptorError` de `kind` `input` si no cumple `0 < cost < 10⁸`; las demás familias no lo usan. `be_reached` sale como
+  `int64` de 0 o 1 (el motor no empaqueta bits) y `be_price` como `decimal128` sin escalar; la capa convierte el
+  primero a booleano de Arrow.
   `row_groups[t]` son las filas de cada row group de salida del θ `t` (el esqueleto de L2),
   y van en el constructor y no en cada `push` porque no cambian por row group.
 - **Ticks sin copia.** `ids`, `time`, `price`, `quantity` y `sold` son `(memoryview de bytes del
@@ -150,7 +155,7 @@ engine.close()
 - **Salida sin copia.** `columns` son los `SealedColumn` de la familia: objetos de solo lectura
   con protocolo de buffer que poseen la memoria del motor. `pyarrow.py_buffer(column)` los
   envuelve sin copiar. En `summaries`, `validity` es el mapa de bits de las columnas `os_*`, o
-  `None`. En `path`, `fit` y `spectrum`, `validity` es una lista con una entrada por columna, `(mapa de bits,
+  `None`. En `path`, `fit`, `spectrum` y `breakeven`, `validity` es una lista con una entrada por columna, `(mapa de bits,
   nulos)` si la columna tiene nulos y `None` si no; `null_count` suma los nulos. `spectrum` agrega un
   séptimo elemento: los eventos del row group sobre el presupuesto, `(confirm_agg_trade_id, ticks)`
   en orden de evento (`ticks` es `extreme_agg_trade_id − reference_agg_trade_id`), con los que el
