@@ -11,21 +11,25 @@
 //! favorable de los que cumplen (el mínimo en un upturn, el máximo en un downturn) y
 //! `be_agg_trade_id` es el id más alto del grupo.
 //!
-//! **Estado O(1).** Un tramo de un evento guarda tres cosas, sin importar sus ticks:
+//! **Estado fijo por tramo.** Un tramo de un evento guarda tres cosas, sin importar sus ticks:
 //! - `hit`: `(tiempo, precio, id)` del primer cruce del tramo, con el id más alto de todos sus
 //!   ticks de ese tiempo;
 //! - `low`: `(tiempo, id)` del menor tiempo del tramo con el id más alto entre sus ticks de ese
 //!   tiempo (cumplan o no);
 //! - `ticks`: cuántos ticks recorrió (para las cuentas del θ).
 //!
-//! **Fusión.** Gana el menor tiempo de `hit`; con el mismo tiempo, el precio menos favorable y el
-//! id más alto. `low` existe porque un instante puede partirse entre dos row groups: si el cruce
-//! está en un tramo y el siguiente empieza con ticks del mismo tiempo que no cumplen, su id cuenta
-//! para el grupo. Los ticks de ese tiempo que no están al frente del otro tramo no pueden existir:
-//! los ids y los tiempos crecen juntos, así que lo que sigue a un tick de tiempo `T` en otro tramo
-//! es de tiempo `≥ T`, y los de tiempo `T` son los primeros. `merge` es asociativo y conmutativo
-//! (mínimos, máximos y comparaciones), así que el orden de llegada de los row groups no cambia ni
-//! un bit.
+//! **Unión ordenada, no en cualquier orden (ITSC-440, H1).** `append` pega el tramo que sigue
+//! *inmediatamente* a otro (ordinales de row group consecutivos). `low` existe porque un instante
+//! puede partirse entre dos row groups: si el cruce está en un tramo y el siguiente empieza con
+//! ticks del mismo tiempo que no cumplen, su id cuenta para el grupo. Esos ticks son el frente del
+//! tramo siguiente (ids y tiempos crecen juntos), pero solo valen cuando ya se sabe el tiempo del
+//! cruce, y un frente se pierde si el tramo se une con uno que no es su vecino: dos tramos sin
+//! cruce y no contiguos, unidos antes de que llegue el que está en medio, dejarían solo el frente
+//! del primero. Por eso la operación **no es asociativa ni conmutativa sobre tramos
+//! arbitrarios**. El motor guarda corridas de row groups vecinos (`Runs`, como T y F) y une solo
+//! vecinos: cada unión es la concatenación exacta de dos tramos contiguos, y cualquier orden de
+//! llegada da el mismo resultado, bit a bit. La memoria es O(corridas de un evento), nunca
+//! O(ticks).
 
 use crate::close::EventErrorKind;
 use crate::input::{EventIn, TickColumns};
@@ -142,42 +146,40 @@ impl BreakevenAcc {
         }
     }
 
-    /// Une otro tramo del mismo evento, en cualquier orden y asociación.
-    pub fn merge(&mut self, other: &BreakevenAcc) {
-        let time = match (self.hit, other.hit) {
-            (Some(a), Some(b)) => Some(a.time.min(b.time)),
-            (one, other) => one.or(other).map(|h| h.time),
-        };
-        let hit = time.map(|time| {
-            let mut won = Hit {
-                time,
-                signed: i64::MAX,
-                id: i64::MIN,
-            };
-            for hit in [self.hit, other.hit].into_iter().flatten() {
-                if hit.time == time {
-                    won.signed = won.signed.min(hit.signed);
-                    won.id = won.id.max(hit.id);
+    /// Pega a continuación de este tramo el que lo sigue sin huecos (el de ordinal de row group
+    /// siguiente): todos los ticks de `next` son posteriores a los de `self`. Con tramos que no
+    /// son vecinos el resultado no es el del evento entero (ver el doc del módulo).
+    pub fn append(&mut self, next: &BreakevenAcc) {
+        // El primer cruce es el de `self` si lo hay (sus ticks son anteriores); si no, el de `next`.
+        let hit = match (self.hit, next.hit) {
+            (Some(mut a), Some(b)) => {
+                if a.time == b.time {
+                    a.signed = a.signed.min(b.signed);
+                    a.id = a.id.max(b.id);
                 }
+                Some(a)
             }
-            // Ticks del mismo instante, al frente de un tramo sin cruce a ese tiempo.
-            for (t, id) in [self.low, other.low].into_iter().flatten() {
-                if t == time {
-                    won.id = won.id.max(id);
-                }
-            }
-            won
-        });
-        self.low = match (self.low, other.low) {
-            (Some(a), Some(b)) => Some(match a.0.cmp(&b.0) {
-                std::cmp::Ordering::Less => a,
-                std::cmp::Ordering::Greater => b,
-                std::cmp::Ordering::Equal => (a.0, a.1.max(b.1)),
-            }),
             (one, other) => one.or(other),
         };
-        self.hit = hit;
-        self.ticks += other.ticks;
+        self.hit = hit.map(|mut hit| {
+            // Ticks del mismo instante que el cruce, al frente del tramo que sigue y sin cruce a
+            // ese tiempo: el id más alto es el suyo.
+            if let Some((time, id)) = next.low {
+                if time == hit.time {
+                    hit.id = hit.id.max(id);
+                }
+            }
+            hit
+        });
+        // El frente es el de `self`; si todo `self` es de un solo instante y `next` sigue en él,
+        // el id más alto de ese instante es el de `next` (el mismo cálculo que `push`).
+        self.low = match (self.low, next.low) {
+            (Some((time, id)), Some((next_time, next_id))) if time == next_time => {
+                Some((time, id.max(next_id)))
+            }
+            (one, other) => one.or(other),
+        };
+        self.ticks += next.ticks;
     }
 }
 
@@ -279,40 +281,79 @@ mod tests {
     }
 
     #[test]
-    fn merging_is_associative_and_commutative_over_every_cut() {
+    fn appending_neighbours_gives_the_whole_event_over_every_cut_and_association() {
         let level = Level::of(&event(1), 200_000).unwrap();
+        // Un tick anterior que no cumple (11), un instante partido (2 000 con el cruce en 12 y
+        // ticks que no cumplen en 13 y 14) y un instante posterior.
         let ticks = [
-            (2_000, 11, 10_050_000_000),
+            (1_500, 11, 10_000_000_000),
             (2_000, 12, 10_021_000_000),
             (2_000, 13, 10_010_000_000),
-            (3_000, 14, 10_090_000_000),
-            (3_000, 15, 10_000_000_000),
+            (2_000, 14, 10_030_000_000),
+            (3_000, 15, 10_090_000_000),
+            (3_000, 16, 10_000_000_000),
         ];
-        let whole = {
+        let acc_of = |part: &[(i64, i64, i64)]| {
             let mut acc = BreakevenAcc::default();
-            for (t, id, p) in ticks {
+            for &(t, id, p) in part {
                 acc.push(&level, t, id, p);
             }
             acc
         };
-        for first in 0..ticks.len() {
-            for second in first..ticks.len() {
-                let parts = [&ticks[..first], &ticks[first..second], &ticks[second..]];
-                let accs = parts.map(|part| {
-                    let mut acc = BreakevenAcc::default();
-                    for &(t, id, p) in part {
-                        acc.push(&level, t, id, p);
-                    }
-                    acc
-                });
-                for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0], [0, 2, 1]] {
-                    let mut merged = BreakevenAcc::default();
-                    for k in order {
-                        merged.merge(&accs[k]);
-                    }
-                    assert_eq!(merged, whole, "cortes {first} y {second}, orden {order:?}");
-                }
+        let whole = acc_of(&ticks);
+        for first in 0..=ticks.len() {
+            for second in first..=ticks.len() {
+                let [a, b, c] = [
+                    acc_of(&ticks[..first]),
+                    acc_of(&ticks[first..second]),
+                    acc_of(&ticks[second..]),
+                ];
+                // (a · b) · c
+                let mut left = a;
+                left.append(&b);
+                left.append(&c);
+                assert_eq!(
+                    left, whole,
+                    "cortes {first} y {second}, de izquierda a derecha"
+                );
+                // a · (b · c)
+                let mut right = b;
+                right.append(&c);
+                let mut right_first = a;
+                right_first.append(&right);
+                assert_eq!(
+                    right_first, whole,
+                    "cortes {first} y {second}, de derecha a izquierda"
+                );
             }
         }
+    }
+
+    /// El contraejemplo de H1: sin cruce y sin ser vecinos, el frente del tramo de la derecha
+    /// no sobrevive. Por eso el motor solo une vecinos (`Runs`) y esta prueba fija la razón.
+    #[test]
+    fn a_front_is_only_safe_when_the_neighbour_in_the_middle_has_arrived() {
+        let level = Level::of(&event(1), 200_000).unwrap();
+        let acc_of = |part: &[(i64, i64, i64)]| {
+            let mut acc = BreakevenAcc::default();
+            for &(t, id, p) in part {
+                acc.push(&level, t, id, p);
+            }
+            acc
+        };
+        let before = acc_of(&[(2_000, 11, 10_010_000_000)]);
+        let crossing = acc_of(&[(3_000, 12, 10_030_000_000)]);
+        let after = acc_of(&[(3_000, 13, 10_010_000_000)]);
+        // En orden de vecindad, el id del grupo del instante 3 000 es 13.
+        let mut ordered = before;
+        ordered.append(&crossing);
+        ordered.append(&after);
+        assert_eq!(ordered.hit.map(|h| (h.time, h.id)), Some((3_000, 13)));
+        // Unidos primero `before` y `after` (no vecinos) se pierde el frente de `after`: el
+        // resultado depende del orden, y por eso el motor no lo permite.
+        let mut skipped = before;
+        skipped.append(&after);
+        skipped.append(&crossing);
+        assert_ne!(skipped.hit, ordered.hit);
     }
 }

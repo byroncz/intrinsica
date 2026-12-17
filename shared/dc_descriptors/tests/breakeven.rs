@@ -373,6 +373,59 @@ fn an_instant_split_between_row_groups_keeps_the_highest_id_of_the_group() {
     }
 }
 
+/// H1 de la revisión de ITSC-440: dos tramos sin cruce que no son contiguos (el del tick 11 y el
+/// del 13) no pueden perder el frente del segundo cuando el cruce (tick 12) llega después. El id
+/// del grupo del instante 3 000 es 13 en cualquier orden de llegada.
+#[test]
+fn a_front_that_arrives_before_its_crossing_is_not_lost() {
+    let (s, ev) = case(
+        1,
+        &[
+            (11, 2_000, "100.1"),
+            (12, 3_000, "100.3"),
+            (13, 3_000, "100.1"),
+        ],
+        13,
+        &[],
+    );
+    for order in permutations(3) {
+        for threads in [1, 4] {
+            let out = one(&s, &ev, &[3, 4], &order, threads);
+            expect(&out, Some(("100.3", 3_000, 13)));
+        }
+    }
+    // Más tramos sin cruce antes del cruce, con instantes que se repiten entre ellos.
+    let (s, ev) = case(
+        1,
+        &[
+            (11, 2_000, "100.1"),
+            (12, 2_000, "100.0"),
+            (13, 3_000, "100.1"),
+            (14, 3_000, "100.0"),
+            (15, 4_000, "100.3"),
+            (16, 4_000, "100.1"),
+            (17, 4_000, "100.0"),
+        ],
+        17,
+        &[],
+    );
+    for cuts in all_cuts(s.len()) {
+        let groups = cuts.len() + 1;
+        if groups > 6 {
+            continue;
+        }
+        for order in permutations(groups) {
+            let out = one(&s, &ev, &cuts, &order, 4);
+            assert_eq!(
+                out.hit().map(|h| h.2),
+                Some(17),
+                "cortes {cuts:?}, orden {order:?}"
+            );
+            expect(&out, Some(("100.3", 4_000, 17)));
+        }
+    }
+}
+
 #[test]
 fn cost_must_be_between_zero_and_one() {
     for cost in [

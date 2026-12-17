@@ -794,8 +794,9 @@ Los ocho casos del criterio de aceptación de ITSC-440 están en
   actualización del anterior. No entran en el `content_hash`.
 - **Motor**: `Config.family = breakeven` y `Config.cost`, un entero en escala 10⁸ (`0.002` es
   `200000`); el motor rechaza un valor fuera de `0 < cost < 10⁸`. Recorre solo el overshoot de cada
-  evento con un estado de 64 B por tramo, que no crece con los ticks del evento, y fusiona los tramos
-  de un evento que cruza row groups en cualquier orden. `be_reached` sale del motor como un `int64` de
+  evento con un estado de 64 B por tramo, que no crece con los ticks del evento, y une los tramos
+  de un evento que cruza row groups solo entre vecinos (corridas de row groups, como T y F), así que el
+  orden de llegada no cambia los bytes. `be_reached` sale del motor como un `int64` de
   0 o 1 y la capa lo convierte al booleano de Arrow (`native.to_batch`).
 - **Disposición física**: la de L2 (ZSTD nivel 3, sin diccionario, ordenado por
   `confirm_agg_trade_id`, mismos row groups que `events.parquet`). El `content_hash` lo calcula

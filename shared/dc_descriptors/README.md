@@ -35,7 +35,7 @@ push(row group k) ──► cola de ítems (θ₀,k) (θ₁,k) … (θ₄₉,k) 
   | `Family::Path` | `path.parquet` | 14 (`PATH_COLUMNS`: la clave y T-01 a T-13) | corridas de row groups vecinos, fusión ordenada |
   | `Family::Fit` | `fit.parquet` | 10 (`FIT_COLUMNS`: la clave y A-01 a A-09) | uno por row group, en cualquier orden (momentos aditivos) |
   | `Family::Spectrum` | `spectrum.parquet` | 31 (`SPECTRUM_COLUMNS`: la clave, F-01 a F-04 con 7 por registro y `c_energy_loc` y `os_energy_loc`) | corridas de row groups vecinos, fusión ordenada (búfer de retornos) |
-  | `Family::Breakeven` | `breakeven.parquet` | 5 (`BREAKEVEN_COLUMNS`: la clave, `be_reached` y `be_price`, `be_time`, `be_agg_trade_id`) | uno por row group, en cualquier orden (mínimo de tiempo) |
+  | `Family::Breakeven` | `breakeven.parquet` | 5 (`BREAKEVEN_COLUMNS`: la clave, `be_reached` y `be_price`, `be_time`, `be_agg_trade_id`) | corridas de row groups vecinos, unión ordenada (el frente de cada tramo espera a su vecino) |
 
   La familia L2e usa `Config.cost`, un entero en escala 10⁸ (`0,002` es `200_000`): el motor rechaza un valor
   fuera de `0 < cost < 10⁸`. Las demás no lo usan.
@@ -158,14 +158,18 @@ push(row group k) ──► cola de ítems (θ₀,k) (θ₁,k) … (θ₄₉,k) 
   el primer tick del overshoot (`C < id ≤ E`) que alcanza el nivel `confirm_price × (1 ± cost)`.
   Recorre solo el overshoot, en enteros (`price · 10⁸` contra `confirm_price · (10⁸ ± cost)` en
   `i128`, sin redondeo) y guarda por tramo un `BreakevenAcc` de **64 B** que no crece con los ticks
-  (`size_of`, fijado por una prueba de `engine.rs`; 104 B con el `Partial` del almacén): `hit` (tiempo,
+  (`size_of`, fijado por una prueba de `engine.rs`; 80 B con los ordinales de la corrida, `Runs`): `hit` (tiempo,
   precio con signo e id del primer cruce), `low` (el menor tiempo del tramo con el mayor id de sus
   ticks de ese tiempo) y `ticks`. La regla es la de la confirmación (ADR-L2-03): `be_time` es el del
   primer candidato que cumple, `be_price` el menos favorable de los que cumplen en ese instante
   (menor en un upturn, mayor en un downturn) y `be_agg_trade_id` el id más alto de **todos** los
-  candidatos del instante. `merge` es asociativo y conmutativo (mínimo de tiempo; con el mismo
-  tiempo, precio con signo menor e id mayor); `low` cubre el instante partido entre dos row groups
-  (un tramo sin cruce que empieza con ticks del mismo tiempo aporta su id al grupo). Un evento con
+  candidatos del instante. `append` pega solo tramos vecinos (ordinales de row group consecutivos), como T y F: el primer
+  cruce es el del tramo de la izquierda si lo hay y, con el mismo tiempo, gana el precio con signo
+  menor y el id mayor; `low` cubre el instante partido entre dos row groups (un tramo sin cruce
+  que empieza con ticks del mismo tiempo aporta su id al grupo). No es asociativa sobre tramos
+  que no son vecinos (dos tramos sin cruce, unidos antes de que llegue el del medio, pierden el
+  frente del segundo), por eso el almacén es `Runs` y no `Partial`; con vecinos, cualquier orden
+  de llegada da los mismos bytes. La memoria es O(corridas del evento), nunca O(ticks). Un evento con
   `direction` fuera de ±1 o `confirm_price ≤ 0` es un error de L2 al cerrar. `be_reached` sale como
   `int64` de 0 o 1 (el motor no empaqueta bits). Se mide con
   `FAMILY=breakeven OVERSHOOT_MAX=2000 cargo run --release -p dc_descriptors --example bench_engine`.

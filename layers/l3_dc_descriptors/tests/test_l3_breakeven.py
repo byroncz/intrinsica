@@ -8,7 +8,7 @@ Se maneja `dc_pyo3.Engine` por los adaptadores de `l3_dc_descriptors.native` (`p
 
 import random
 from decimal import Decimal
-from itertools import pairwise
+from itertools import pairwise, permutations
 
 import beref
 import dc_pyo3
@@ -206,6 +206,23 @@ def test_an_instant_split_between_row_groups_keeps_the_highest_id_of_the_group()
         table, _ = run(series, [3, 4], order, 4, beref.COST)
         (row,) = table.to_pylist()
         assert crossing(row) == (Decimal("100.3"), 2000, 12), order
+
+
+def test_a_front_that_arrives_before_its_crossing_is_not_lost():
+    # H1 de la revisión de ITSC-440: el tick 11 (sin cruce) y el 13 (mismo instante que el cruce,
+    # sin cumplir) no son vecinos; si el 12 (el cruce) llega al final, el id del grupo del
+    # instante 3000 sigue siendo 13 en cualquier orden y con cualquier número de hilos.
+    case = {
+        "direction": 1,
+        "overshoot": [(11, 2000, "100.1"), (12, 3000, "100.3"), (13, 3000, "100.1")],
+        "after": [],
+    }
+    series = hand_series(case)
+    for order in permutations(range(3)):
+        for threads in (1, 4):
+            table, _ = run(series, [3, 4], list(order), threads, beref.COST)
+            (row,) = table.to_pylist()
+            assert crossing(row) == (Decimal("100.3"), 3000, 13), (order, threads)
 
 
 def random_series(seed: int) -> Series:
