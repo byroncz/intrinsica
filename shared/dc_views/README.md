@@ -1,8 +1,9 @@
 # dc_views
 
 Vistas SQL versionadas de L3 sobre `summaries` unido a `events`, y los cargadores
-que las crean en una conexión de DuckDB. Hoy hay dos: `derived`, la familia D, M y N
-(`src/dc_views/derived.sql`), y `compare`, generada por regla (`src/dc_views/compare.py`).
+que las crean en una conexión de DuckDB. Hoy hay tres: `derived`, la familia D, M y N
+(`src/dc_views/derived.sql`), `extended`, las medidas del punto de equilibrio
+(`src/dc_views/extended.sql`), y `compare`, generada por regla (`src/dc_views/compare.py`).
 
 ## Qué es la vista `derived`
 
@@ -95,6 +96,39 @@ repite como literal marcado con `/* SILENCE_US */`, porque la sonda `l3_derived_
 ejecuta el `.sql` sin importar este paquete; una prueba exige que el literal sea el
 valor de la constante. Cambiar el umbral exige cambiar los tres sitios y subir
 `DERIVED_VERSION`.
+
+## La vista `extended`
+
+Una fila por evento de `events` (L2) unido a `breakeven` (L2e) por `(theta, confirm_agg_trade_id)`:
+las claves, `cost`, `be_reached`, `be_level` y cinco medidas del punto de equilibrio (`net_osv`,
+`ceiling`, `be_duration`, `ceiling_duration`, `be_excess`). Se calculan al leer; `breakeven.parquet`
+no las guarda. Columnas, fórmulas y regla de nulos en
+[`docs/data-contracts.md`](../../docs/data-contracts.md#vista-extended).
+
+`EXTENDED_VERSION` (`dc_views.EXTENDED_VERSION`) es la versión de `src/dc_views/extended.sql`;
+coincide con su primera línea (`-- extended_version: X.Y.Z`) y una prueba lo exige. Cítala al
+reportar cualquier número que salga de la vista. `DERIVED_VERSION` no cambia.
+
+```python
+import duckdb
+from dc_views import EXTENDED_VERSION, load_extended
+
+con = duckdb.connect()
+version = load_extended(con, events, breakeven)  # rutas: cost sale de los metadatos
+version = load_extended(con, events_table, breakeven_table, cost="0.002")  # en memoria
+con.execute("SELECT * FROM extended").fetchall()
+```
+
+- `events` y `breakeven` aceptan las mismas tres formas que en `load_derived`: tabla de PyArrow,
+  ruta a un `.parquet` o ruta a una raíz hive (se leen solo los `events.parquet` y
+  `breakeven.parquet`).
+- `cost` sale del metadato `cost` de los archivos `breakeven.parquet`. Si dos archivos traen valores
+  distintos, o uno no lo trae, falla con `ValueError`. Con una tabla en memoria, `cost` es obligatorio
+  (una fracción `0 < cost < 1` con 8 decimales como máximo); con una ruta, si se pasa, debe ser el
+  de los archivos.
+- Un evento sin fila en `breakeven` es un error al leer (`SELECT *`), no una fila con nulos. La
+  unión supone una fila de `breakeven` por evento: no detecta duplicados.
+- `load_extended` se puede llamar otra vez sobre la misma conexión: reemplaza las relaciones y la vista.
 
 ## La vista `compare`
 
