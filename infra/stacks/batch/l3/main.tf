@@ -17,12 +17,14 @@ locals {
   # catálogo de θ de L2, y escribe solo bajo l3/. El catálogo lo edita el humano
   # y lo siembra el stack l2, así que esta cuenta solo lo lee. Los descriptores
   # van a su propio bucket, dc-descriptors (ITSC-350): el módulo layer da un solo
-  # rol por bucket y en dc-events L3 no podría leer l2/ y escribir l3/.
+  # rol por bucket y en dc-events L3 no podría leer l2/ y escribir l3/. La familia
+  # breakeven (ITSC-444) escribe en la raíz propia l2e/ del mismo bucket, sin bucket
+  # nuevo: por eso dc-descriptors lleva dos prefijos.
   access = {
     (local.buckets["landing"])        = { role = "roles/storage.objectViewer", prefixes = ["l1/"] }
     (local.buckets["dc-events"])      = { role = "roles/storage.objectViewer", prefixes = ["l2/"] }
     (local.buckets["manifest"])       = { role = "roles/storage.objectViewer", prefixes = ["l2/"] }
-    (local.buckets["dc-descriptors"]) = { role = "roles/storage.objectUser", prefixes = ["l3/"] }
+    (local.buckets["dc-descriptors"]) = { role = "roles/storage.objectUser", prefixes = ["l3/", "l2e/"] }
     (local.buckets["dq-findings"])    = { role = "roles/storage.objectUser", prefixes = ["l3/"] }
   }
 
@@ -33,6 +35,9 @@ locals {
     L3_EVENTS_ROOT    = "gs://${local.buckets["dc-events"]}/l2"
     L3_SUMMARIES_ROOT = "gs://${local.buckets["dc-descriptors"]}/l3"
     L3_DQ_ROOT        = "gs://${local.buckets["dq-findings"]}/l3"
+    # Raíz propia de la familia breakeven (ITSC-444): de ella cuelga cost=<c>/theta=<t>/…
+    # Solo la lee la CLI con --family breakeven. Mismo bucket, otro prefijo.
+    L2E_ROOT = "gs://${local.buckets["dc-descriptors"]}/l2e"
     # Primer mes de la serie de L2: el único sin mes anterior. Se declara, no se
     # infiere.
     L3_SERIES_START = "2017-08"
