@@ -34,10 +34,10 @@ locals {
     L3_LANDING_ROOT   = "gs://${local.buckets["landing"]}/l1"
     L3_EVENTS_ROOT    = "gs://${local.buckets["dc-events"]}/l2"
     L3_SUMMARIES_ROOT = "gs://${local.buckets["dc-descriptors"]}/l3"
+    L3_DQ_ROOT        = "gs://${local.buckets["dq-findings"]}/l3"
     # Raíz propia de la familia breakeven (ITSC-444): de ella cuelga cost=<c>/theta=<t>/…
     # Solo la lee la CLI con --family breakeven. Mismo bucket, otro prefijo.
     L2E_ROOT = "gs://${local.buckets["dc-descriptors"]}/l2e"
-    L3_DQ_ROOT        = "gs://${local.buckets["dq-findings"]}/l3"
     # Primer mes de la serie de L2: el único sin mes anterior. Se declara, no se
     # infiere.
     L3_SERIES_START = "2017-08"
