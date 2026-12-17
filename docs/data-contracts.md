@@ -936,6 +936,94 @@ derived = con.execute("SELECT * FROM derived").to_arrow_table()
 sus tres formas de entrada y la advertencia sobre las raíces hive están en
 [`shared/dc_views/README.md`](../shared/dc_views/README.md).
 
+### Vista `extended`
+
+Medidas del punto de equilibrio por evento (L2e). `breakeven.parquet` guarda solo si el overshoot
+alcanzó el nivel y en qué tick; las medidas que usa el análisis son restas entre esas columnas y las
+de L2. No se guardan: la vista las calcula al leer, igual que `osv` en `derived`, y cambiar una
+fórmula no obliga a volver a correr nada. Une `events` de L2 con `breakeven` por `(theta,
+confirm_agg_trade_id)`, una fila por evento. Versión: `EXTENDED_VERSION` de `dc_views` (hoy `1.0.0`),
+igual a la primera línea del `.sql`. Fuente en código:
+[`shared/dc_views/src/dc_views/extended.sql`](../shared/dc_views/src/dc_views/extended.sql). Una
+prueba (`shared/dc_views/tests/test_dc_views_contract_doc.py`) rompe el CI si esta tabla se desvía de
+las columnas y los tipos de la vista.
+
+`ref`, `conf` y `ext` son `reference_price`, `confirm_price` y `extreme_price`; `d` la `direction`;
+`nivel` es `conf × (1 + d × cost)` (`be_level`). `be_reached` falso solo anula cuatro columnas:
+`ceiling`, `be_duration`, `ceiling_duration` y `be_excess`.
+
+| Columna | Tipo DuckDB | Fórmula | Nulos |
+|---|---|---|---|
+| `theta` | DECIMAL(9,8) | clave, la de `events` | nunca |
+| `confirm_agg_trade_id` | BIGINT | clave, la de `events` | nunca |
+| `cost` | DECIMAL(9,8) | el de los metadatos de `breakeven.parquet` (o el argumento, con tablas en memoria) | nunca |
+| `be_reached` | BOOLEAN | el de `breakeven` | nunca |
+| `be_level` | DECIMAL(38,24) | `conf × (1 + d × cost)` | nunca |
+| `net_osv` | DOUBLE | `(\|ext − conf\| − conf × cost) / (ref · θ)` | nunca |
+| `ceiling` | DOUBLE | `net_osv` si `be_reached` | `be_reached` falso |
+| `be_duration` | BIGINT | `be_time − confirm_time`, en µs | `be_reached` falso |
+| `ceiling_duration` | BIGINT | `extreme_time − be_time`, en µs | `be_reached` falso |
+| `be_excess` | DOUBLE | `\|be_price − nivel\| / (ref · θ)` | `be_reached` falso |
+
+**Unidades.** `net_osv`, `ceiling` y `be_excess` van en veces umbral, con el mismo divisor de `osv`
+(`ref · θ`). `net_osv` es lo que sobra del overshoot tras pagar el costo: negativo si el extremo no
+llegó al nivel. `ceiling` es lo que sobra en el mejor punto, y `ceiling_duration`, cuánto se tarda en
+llegar a él desde el cruce.
+
+**Aritmética exacta.** `be_level` y el numerador de `net_osv` se calculan en `DECIMAL`; solo la
+división final es `DOUBLE`. `confirm_price` y `extreme_price` se pasan a `DECIMAL(38,8)` antes de
+multiplicar: sin eso DuckDB falla con «Overflow in multiplication of DECIMAL(18)». Así el signo de
+`net_osv` es exacto: `net_osv ≥ 0` cuando y solo cuando el extremo cumple el nivel, es decir, cuando
+`be_reached` es verdadero (con confirmación en 65432.10987654 y `cost = 0.002` el nivel es
+65562.97409629308: un extremo en 65562.97409629 da `net_osv < 0` y uno en 65562.97409630, `> 0`).
+
+**Regla de nulos.** `ceiling`, `be_duration`, `ceiling_duration` y `be_excess` son nulas si y solo si
+`be_reached` es falso. Nunca hay `NaN` ni infinitos: el divisor `ref · θ` es positivo.
+
+**Unión 1:1.** La vista tiene las mismas filas que `events`. Un evento sin fila en `breakeven` no da
+una fila con nulos: `be_reached` falla con un error que nombra `theta` y `confirm_agg_trade_id`. El
+error salta al leer una columna que viene de `breakeven` (`SELECT *` siempre la lee), no al crear la
+vista. Con `events` como raíz hive, `year` y `month` pasan entre las claves y `cost`, como en `derived`.
+
+**De dónde sale `cost`.** `load_extended(con, events, breakeven, cost=None)` lo lee del metadato
+`cost` de los archivos `breakeven.parquet` cuando `breakeven` es una ruta (un archivo o una raíz); falla
+con `ValueError` si un archivo no lo trae o si dos traen valores distintos, y si se pasa `cost` junto
+con una ruta, debe ser el mismo. Con una tabla en memoria, `cost` es obligatorio. En todos los casos
+debe cumplir `0 < cost < 1` con 8 decimales como máximo.
+
+**Raíz de `breakeven`.** Un costo por raíz: la ruta L2e lleva `cost=<c>` entre `asset=` y `theta=`
+(ver [Ruta y frontera de `breakeven.parquet`](#ruta-y-frontera-de-breakevenparquet)), así que la raíz que se
+pasa a `load_extended` es `.../asset=<a>/cost=<c>` o una más alta que contenga un solo directorio
+`cost=<c>`. Una raíz con dos directorios `cost=` falla con `ValueError` (`cost distinto`), porque
+los archivos traen costos distintos.
+
+```python
+import duckdb
+from dc_views import EXTENDED_VERSION, load_extended
+
+con = duckdb.connect()
+asset = "provider=binance/market=spot/asset=BTCUSDT"
+theta_month = "theta=0.00098052/year=2026/month=09"
+load_extended(
+    con,
+    f"<raíz L2>/{asset}/{theta_month}/events.parquet",
+    f"<raíz L2e>/{asset}/cost=0.00200000/{theta_month}/breakeven.parquet",
+)
+extended = con.execute("SELECT * FROM extended").to_arrow_table()
+```
+
+**Casos a mano** (`cost = 0.002`, `θ = 0.01`, confirmación en 100 en el tiempo 1000; las pruebas están
+en `shared/dc_views/tests/test_dc_views_extended.py`):
+
+| Caso | `ref` | Extremo (precio, tiempo) | Cruce (precio, tiempo) | Resultado |
+|---|---|---|---|---|
+| Cruce simple | 99 | 100.6, 4000 | 100.25, 3000 | `net_osv` = `ceiling` = 0.4/0.99; `be_duration` 2000; `ceiling_duration` 1000; `be_excess` 0.05/0.99 |
+| No llega | 99 | 100.19, 3000 | no | `net_osv` = −0.01/0.99; lo demás nulo |
+| Overshoot vacío | 99 | 100, 1000 | no | `net_osv` = −0.2/0.99; lo demás nulo |
+| Extremo exacto en el nivel | 99 | 100.2, 2000 | 100.2, 2000 | `net_osv` = `ceiling` = 0; `be_duration` 1000; `ceiling_duration` 0; `be_excess` 0 |
+| Downturn | 101 | 99.0, 4000 | 99.8, 3000 | `net_osv` = `ceiling` = 0.8/1.01; `be_duration` 2000; `ceiling_duration` 1000; `be_excess` 0 |
+| A 10⁻⁸ del nivel | 99 | 100.19999999, 2000 | no | `net_osv` negativo; lo demás nulo |
+
 ### Vista `compare`
 
 Un número por evento que compara el overshoot con la confirmación, para cada medida
