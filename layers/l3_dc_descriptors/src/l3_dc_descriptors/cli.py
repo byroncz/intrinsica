@@ -739,7 +739,8 @@ def _parser() -> argparse.ArgumentParser:
         "--family",
         default=FAMILY,
         help=f"familia de descriptores: {', '.join(FAMILIES)} (por defecto {FAMILY!r}). "
-        f"{PATH_FAMILY!r}, {FIT_FAMILY!r} y {SPECTRUM_FAMILY!r} necesitan 'summaries.parquet' del mes",
+        f"{PATH_FAMILY!r}, {FIT_FAMILY!r}, {SPECTRUM_FAMILY!r} y {BREAKEVEN_FAMILY!r} necesitan "
+        "'summaries.parquet' del mes; este último, además, --cost y --extended-root",
     )
     parser.add_argument(
         "--cost",
