@@ -29,7 +29,9 @@ memoria del mes muere con su proceso. Un mes que ningún θ necesita se salta si
 | `--series-start` / `L3_SERIES_START` | Primer mes de la serie de L2, el único sin mes anterior. Se declara, no se infiere |
 | `--thetas` | Acota el catálogo, en decimal como en la ruta (`0.00010000,0.00031313`) |
 | `--force` | Reprocesa el rango ignorando la frontera. Exige `--from`; solo en `backfill` |
-| `--family` | `summaries` (la predeterminada), `path` (la familia T, `path.parquet`, [TRD-L3 §7.2.1](../../docs/TRD/l3.md#721-salida--pathparquet-familia-t)), `fit` (la familia A, `fit.parquet`, [TRD-L3 §7.2.2](../../docs/TRD/l3.md#722-salida--fitparquet-familia-a), ITSC-400) o `spectrum` (la familia F, `spectrum.parquet`, [TRD-L3 §7.2.3](../../docs/TRD/l3.md#723-salida--spectrumparquet-familia-f), ITSC-413); otro valor es código 2. `path`, `fit` y `spectrum` repiten el esqueleto de `summaries.parquet`: sin él en el mes, el θ sale del rango con `family_skeleton_missing` y la corrida termina con código 1. No concilian ticks (ya lo hizo S) y su frontera nunca supera la de `summaries` |
+| `--family` | `summaries` (la predeterminada), `path` (la familia T, `path.parquet`, [TRD-L3 §7.2.1](../../docs/TRD/l3.md#721-salida--pathparquet-familia-t)), `fit` (la familia A, `fit.parquet`, [TRD-L3 §7.2.2](../../docs/TRD/l3.md#722-salida--fitparquet-familia-a), ITSC-400) `spectrum` (la familia F, `spectrum.parquet`, [TRD-L3 §7.2.3](../../docs/TRD/l3.md#723-salida--spectrumparquet-familia-f), ITSC-413) o `breakeven` (la familia L2e, `breakeven.parquet`, [TRD-L3 §7.2.4](../../docs/TRD/l3.md#724-salida--breakevenparquet-familia-l2e), ITSC-441; necesita `--cost` y su raíz); otro valor es código 2. `path`, `fit`, `spectrum` y `breakeven` repiten el esqueleto de `summaries.parquet`: sin él en el mes, el θ sale del rango con `family_skeleton_missing` y la corrida termina con código 1. No concilian ticks (ya lo hizo S) y su frontera nunca supera la de `summaries` |
+| `--cost` | Solo con `--family breakeven`, **obligatorio y sin valor por defecto**: el costo de operar como fracción del precio de confirmación (`0.002`). Debe cumplir `0 < cost < 1` y ser exacto a 8 decimales; un valor inválido, o `--cost` con otra familia, es código 2 antes de leer datos. Cada costo escribe en su directorio `cost=<c>` |
+| `--extended-root` / `L2E_ROOT` | Solo con `--family breakeven`: la raíz propia de L2e (ruta local o `gs://`), donde cuelga `cost=<c>/theta=<t>/…`. Sin ella, la familia termina con código 2 antes de leer datos. Las demás familias no la usan |
 | `--thetas-uri` / `L3_THETAS_URI` | **Obligatorio.** El catálogo de θ: el mismo objeto `l2/thetas.yaml` que usa L2 (ruta local o `gs://`). L3 no lleva copia |
 | `--asset` | Activo; por defecto `BTCUSDT` |
 
@@ -73,6 +75,7 @@ fija), así que un evento de S que cruza row groups pesa más de 240 B. La cifra
 | `fit` (A) | 672 B (`Partial<FitAcc>`) | 97 B | **769 B** | 1,0 M de eventos | ≈ 769 MB |
 | `path` (T) | 272 B (una `Run`) | 97 B | **369 B** (cota inferior) | 2,2 M de eventos | ≈ 369 MB |
 | `spectrum` (F) | 120 B (una `SpectrumRun`) **más 4 B por retorno guardado** | 97 B | **217 B** más `4 × Engine.buffered_ticks()` | 3,7 M de eventos sin retornos | ≈ 217 MB más 4 MB por millón de retornos |
+| `breakeven` (L2e) | 80 B (una `BreakevenRun`: los 64 B de `BreakevenAcc` más los ordinales de la corrida) | 97 B | **177 B** (cota inferior) | 4,5 M de eventos | ≈ 177 MB |
 
 F (ITSC-412, ADR-L3-19) es la única familia cuyo estado crece con los ticks del evento abierto: guarda los
 retornos de sus fases hasta cerrarlo (`f32`, 4 B cada uno), con un tope de 130 M de ticks por evento (520 MB por evento en el peor caso, sumando sus dos fases).
@@ -132,9 +135,9 @@ sin ningún θ listo y con rezagados; 2 uso o configuración (no escribe nada).
 **Frontera** ([§8.2](../../docs/TRD/l3.md#82-modo-backfill-histórico)): por θ y familia, el fin del
 **prefijo contiguo de meses válidos** desde `--series-start` (ITSC-419): ningún mes anterior a la
 frontera puede ser inválido, y con un archivo inválido en el mes `m` es `m − 1` aunque haya válidos
-después. Un archivo de la familia (`summaries.parquet`, `path.parquet`, `fit.parquet` o
-`spectrum.parquet`) es válido si su esquema, `theta`, `state_version` y filas por row group son los
-de la imagen y los de `events.parquet` de L2 del mes. Sale de un listado de la raíz de L3 más el
+después. Un archivo de la familia (`summaries.parquet`, `path.parquet`, `fit.parquet`,
+`spectrum.parquet` o `breakeven.parquet`) es válido si su esquema, `theta`, `state_version` y filas por row group son los
+de la imagen y los de `events.parquet` de L2 del mes; el de `breakeven` declara además en su pie el `cost` de la corrida (otro `cost` es otro archivo: no es válido y hace retroceder la frontera). La frontera de `breakeven` es por `(cost, θ)`: solo mira los archivos del directorio `cost=<c>` de la corrida y su techo es el de `summaries`. Sale de un listado de la raíz de L3 más el
 pie de **cada** archivo de la serie (solo pies; el log dice cuántos archivos, cuántos pies se leyeron de verdad, con cuántos lectores y cuánto tardó). Si la frontera
 retrocede por archivos inválidos, un `theta_frontier_regressed` por θ lo avisa, y el cierre de
 `backfill` deja `backfill: N meses procesados, K saltados por estar al día, de M en el rango` y
@@ -143,7 +146,7 @@ un `backfill_summary`. Un mes sin `events.parquet` y `carry_over.parquet` de L2 
 con sus dos Parquet pero sin `content_hash.json` (el linaje que L2 publica, ITSC-368) falla la
 unidad con `l2_lineage_missing`: se cubre con el backfill del linaje antes del apply de la
 imagen ([runbook](../../docs/runbooks/operacion-l3.md#cambios-requeridos)). En `monthly`, un θ
-que no llegó al mes previo (`l3_frontier`) o al que L2 no le ha llegado (`l2_missing`) o, en `--family path`, `fit` o `spectrum`, no tiene `summaries.parquet` del mes (`summaries_missing`) deja
+que no llegó al mes previo (`l3_frontier`) o al que L2 no le ha llegado (`l2_missing`) o, en `--family path`, `fit`, `spectrum` o `breakeven`, no tiene `summaries.parquet` del mes (`summaries_missing`) deja
 `theta_behind_frontier` y no falla la unidad mientras otro avance.
 
 **Hallazgos**: el catálogo de `check_type` y sus `details` están en
@@ -256,12 +259,30 @@ motor suelta un lote de fronteras al cerrarse sus eventos, y compara además las
 motor con las de `read_row_groups`, row group a row group. El diseño y por qué es nativo están en
 [TRD-L3 ADR-L3-16](../../docs/TRD/l3.md).
 
-**Familia L2e (ITSC-440, sin conectar).** El motor y `schema.py` ya traen el punto de equilibrio
+**Familia L2e (`breakeven`, ITSC-440 e ITSC-441).** El motor y `schema.py` traen el punto de equilibrio
 (`BREAKEVEN_SCHEMA`, `BREAKEVEN_STATE_VERSION`, `cost_scaled` y `cost_text`; `native.new_engine` acepta
 `family="breakeven"` y `cost`), y `to_batch` convierte `be_reached` (`int64` de 0 o 1 en el motor) al
-booleano de Arrow. La CLI **no** la escribe todavía: `--family breakeven --cost`, su ruta, su frontera y
-la conciliación son de la hija 2. `tests/test_l3_breakeven.py` y la referencia `tests/beref.py` prueban el
-motor por los bindings ([ADR-L3-20](../../docs/TRD/l3.md)).
+booleano de Arrow. Desde ITSC-441 la CLI la escribe: `--family breakeven --cost <c>`, en `backfill` y
+`monthly`, con su raíz propia (`--extended-root` o `L2E_ROOT`):
+
+```text
+<extended-root>/provider=<p>/market=<m>/asset=<a>/cost=<c>/theta=<t>/year=YYYY/month=MM/breakeven.parquet
+```
+
+con `<c>` a 8 decimales (`cost=0.00200000`): otro costo escribe en otro directorio y dos comisiones
+conviven sin pisarse. Es la única familia que no escribe en la raíz de L3, y por eso necesita
+`L3_SUMMARIES_ROOT` (el esqueleto) además de su raíz. Se escribe con `FamilyWriter` sobre el esqueleto de
+`summaries.parquet` y su pie lleva `state_version` y `cost` (`cost_text`). **Verificación al escribir**
+(`extended.BreakevenEvents.verify`, antes de cada `write_row_group`): contra las columnas de L2 del mismo
+row group se comprueba que `be_reached` es verdadero exactamente cuando `extreme_price` cumple el nivel; que,
+si llegó, `confirm_agg_trade_id < be_agg_trade_id ≤ extreme_agg_trade_id`, `confirm_time < be_time ≤
+extreme_time` y `be_price` cumple el nivel sin pasar de `extreme_price`; y que las tres `be_*` nulables son
+nulas si y solo si `be_reached` es falso. El nivel se decide en enteros exactos (el `float64` solo descarta
+lo claro). Si algo falla, la unidad termina con `BreakevenMismatch` (código 1, sin hallazgo propio) y no
+publica ningún archivo del mes. Anotar las columnas de L2 cuesta 57 B por evento de un row group leído y
+aún no escrito, el mismo tope de la huella del esqueleto. `summaries_summary` y `unit_timing` llevan
+`family` y `cost`. `tests/test_l3_breakeven.py` y la referencia `tests/beref.py` prueban el motor por los
+bindings ([ADR-L3-20](../../docs/TRD/l3.md)); `tests/test_l3_breakeven_family.py`, la conexión a la capa.
 
 ## Uso en local del núcleo
 
