@@ -1235,6 +1235,8 @@ locales (`uv run`).
 | `l3_complexity_probe.py` | Sonda de la familia X (ITSC-432): Hurst (DFA-1) y entropía de permutación de una ventana de cada fase contra el barajado y contra un sustituto que conserva el espectro (IAAFT), redundancia con las columnas de F, T y `c_ticks` y costo por punto; lee L1, `events`, `summaries`, `path` y `spectrum` sobre un θ y una lista de meses; da D, piso, ρ y el veredicto `sigue\|retirada` por medida | `--theta <θ> --months YYYY-MM,YYYY-MM` |
 | `l3_tick_pairs.py` | Sonda previa de la familia J (ITSC-433): sobre los pares de ticks seguidos de L1 de una lista de meses cuenta cuántos comparten hora (misma `transact_time` y mismo milisegundo), arma la tabla de transición de lado por cambio de precio y da la fracción de escalera, la reversión y la autocorrelación del cambio de precio | `--months YYYY-MM,YYYY-MM` |
 
+| `l3_overshoot_census.py` | Censo del recorrido del overshoot en veces umbral, `osv` (ITSC-443): lee solo `events.parquet` de L2 y cuenta, por θ, semana, mes y dirección, los eventos por tramo de `osv` y los que cubren el costo y la comisión; escribe tres tablas y una ficha en `analysis/` de viz | `--cost 0.00200200 --fee 0.00100000` |
+
 El apply del stack `ops` publica todos estos scripts en `scripts/`; verifica con
 `gcloud storage ls gs://<proyecto>-ops/scripts/`.
 
@@ -2608,6 +2610,122 @@ O(row group), no O(mes).
 **Cómo correrla.** *Actions → Run job*: `job` = `ops-script`, `script` =
 `gs://<proyecto>-ops/scripts/l3_tick_pairs.py` (la URI completa), `args` = `--months
 YYYY-MM,YYYY-MM`. Las corridas las lanza y aprueba el humano.
+
+### `l3_overshoot_census.py`
+
+Cuenta qué tan largo es el overshoot de cada evento **en veces umbral** (ITSC-443). Ese número es `osv`
+de la vista `derived`: `abs(extreme_price − confirm_price) / (reference_price × theta)`. El script no crea
+ningún indicador: reparte los eventos en 25 tramos de `osv` y guarda tablas pequeñas. Dibujar va aparte
+(los mapas umbral × mes los hace el arquitecto en el tablero). **No lee L3 ni ticks:** solo
+`events.parquet` de L2, un row group a la vez y con siete columnas (`reference_price`, `confirm_price`,
+`extreme_price`, `confirm_time`, `confirm_agg_trade_id`, `extreme_agg_trade_id` y `direction`). No importa
+ninguna capa y abre cada archivo por su ruta completa, por la
+[trampa del 403](#la-trampa-del-403-por-prefijo). `ops-script` ya lee L2 y ya crea objetos bajo
+`analysis/` de viz: no pide permisos nuevos.
+
+1. Comprueba que el script está publicado (el apply del stack `ops` lo sube tras el merge):
+   `gcloud storage ls gs://<proyecto>-ops/scripts/l3_overshoot_census.py`.
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l3_overshoot_census.py
+   args   = --cost 0.00200200 --fee 0.00100000
+   ```
+
+   `--cost` y `--fee` son **obligatorios y no tienen valor por defecto**: se validan `0 < valor < 1` y
+   exactos a 8 decimales (un `0.123456789` o un `1e-3` sale con código 2). `--cost` es la fracción del
+   precio de confirmación que el extremo debe superar para cubrir el costo (la regla de L2e);
+   `--fee`, la comisión por lado. Sin más `args` lee todo el histórico de L2 y deja:
+
+   ```text
+   gs://<proyecto>-viz/analysis/l3/provider=binance/market=spot/asset=BTCUSDT/overshoot-census/<desde>_<hasta>/
+   ├── weekly.parquet
+   ├── monthly.parquet
+   ├── files.parquet
+   └── meta.json
+   ```
+
+   | Argumento | Para qué |
+   |---|---|
+   | `--from YYYY-MM`, `--to YYYY-MM` | Meses, ambos incluidos. Por defecto, del primer al último mes con `events.parquet` |
+   | `--sample` | Nombre de la subcarpeta. Por defecto `<desde>_<hasta>`, los meses del rango |
+   | `--readers N` | `(θ, mes)` leídos a la vez (8 por defecto) |
+   | `--analysis-root` | Raíz de la salida (`gs://<proyecto>-viz/analysis` por defecto; también una ruta local) |
+   | `--catalog`, `--events-root` | Catálogo y raíz de L2, para correr en local. `--l3-root` se acepta por compatibilidad con `l3_duration_census.py` y no se usa |
+   | `--provider`, `--market`, `--asset` | La serie (binance, spot, BTCUSDT) |
+
+   **No pisa.** Si el destino ya tiene `meta.json`, sale con 2 antes de leer: elige otro `--sample`.
+
+   **Cuánto tarda.** No está medido en la nube. Lee un archivo por (θ, mes) y siete columnas, menos que
+   el censo de duración (tres archivos), y el cómputo por row group es aritmética de columnas. El job
+   vence a los 3.600 s: si no alcanza, lánzalo por tramos de meses con `--from` y `--to` (cada tramo en
+   su `--sample`). Las llaves (semana o mes, dirección) no dependen del archivo, así que dos tramos se
+   suman; el par de eventos que une el último mes de un tramo con el primero del siguiente no se cuenta.
+   El `pared_s` de la última línea es el dato para la próxima vez.
+
+3. Lee el log: una línea por θ al cerrarlo
+   (`θ=… archivos=… faltantes=… events=… no_os=… ge_cost=… ge_fee=… osv_mismatch=… chain_pairs=… same_dir_pairs=…`),
+   las rutas escritas y, como última línea:
+
+   ```text
+   overshoot census: thetas=<θ con archivo> archivos=<leídos> faltantes=<sin events.parquet o ilegibles> eventos=<total> pared_s=<segundos>
+   ```
+
+4. **Cómo saber que terminó bien.** Las tres condiciones juntas:
+
+   - `meta.json` existe (se escribe de última: si falta, la corrida se cortó; borra la carpeta a mano o
+     usa otro `--sample`) y el código de salida es 0.
+   - `faltantes` es 0, o los de `meta.json` → `missing_files` se explican (un mes sin `events.parquet`,
+     un archivo ilegible con su motivo).
+   - Ninguna línea `ALERTA same_dir_pairs=…`: en `files.parquet`, `same_dir_pairs` debe sumar 0, porque
+     los eventos de un θ alternan subida y bajada. Si no es 0, se reporta y no se interpreta nada que
+     dependa de la alternancia. Mira también `osv_mismatch`: debe ser 0.
+
+   El script se niega a escribir la ficha, y sale con 1, si las tres tablas no suman lo mismo por θ o si
+   los 25 tramos de una fila no suman `events − no_os`. Descarga los cuatro archivos y compártelos con el
+   arquitecto.
+
+**Qué trae cada tabla.** `weekly.parquet` trae una fila por (`theta`, `week`, `direction`) con `events`
+mayor que cero; `week` es el lunes (UTC) de la semana de `confirm_time`. `monthly.parquet`, lo mismo por
+(`theta`, `month`, `direction`), con `month` el día 1. **El mes es el de `confirm_time`, no el del
+archivo:** en L2 un evento se guarda en el mes en que confirma el evento siguiente (ADR-L2-06). Por eso
+`files.parquet` (una fila por archivo leído, también con cero eventos; `year` y `month` son los del
+archivo) y `monthly` no coinciden mes a mes, aunque suman lo mismo por θ.
+
+| Columna | Qué es |
+|---|---|
+| `direction` | `1` subida, `−1` bajada |
+| `events`, `no_os` | Eventos, y los **sin overshoot** (`extreme_agg_trade_id` = `confirm_agg_trade_id`) |
+| `ge_cost` | Eventos con `extreme_price ≥ confirm_price × (1 + cost)` en una subida, o `extreme_price ≤ confirm_price × (1 − cost)` en una bajada. Decimal exacto |
+| `ge_fee` | Eventos con `extreme_price × (1 − fee) ≥ confirm_price × (1 + fee)` en una subida, o `extreme_price × (1 + fee) ≤ confirm_price × (1 − fee)` en una bajada. Decimal exacto |
+| `osv_sum`, `osv_sq_sum` | Σ `osv` y Σ `osv²` de todos los eventos; uno sin overshoot aporta 0 |
+| `net_osv_sum` | Σ (`osv − cost × confirm_price / (reference_price × theta)`) de todos los eventos |
+| `b00` … `b24` | Eventos con overshoot por tramo de `osv` |
+| `osv_mismatch` (solo `files`) | Eventos con overshoot y `osv` = 0, o sin overshoot y `osv` > 0 |
+| `chain_pairs`, `same_dir_pairs` (solo `files`) | Pares de eventos seguidos del mismo θ en orden de `confirm_agg_trade_id`, y los de la misma dirección. El último evento de un mes hace par con el primero del siguiente y se cuenta en el archivo del segundo; si falta un mes entre los dos, no hay par |
+
+**Los tramos.** El tramo es el número de bordes menores o iguales que `osv`, con el borde inferior
+incluido: `0,01; 0,02; 0,03; 0,05; 0,075; 0,1; 0,15; 0,2; 0,25; 0,3; 0,4; 0,5; 0,6; 0,75; 1; 1,25; 1,5; 2;
+2,5; 3; 4; 5; 7,5; 10` (24 bordes, 25 tramos; el 0 es todo lo que queda por debajo de 0,01). Se asigna
+con comparación exacta en decimal (`abs(extreme_price − confirm_price) ≥ borde × reference_price × theta`),
+nunca en `float`, así que un `osv` de justo 0,5 cae en el tramo 12 y uno a 10⁻⁸ por debajo, en el 11. Los
+tramos solo cuentan eventos con overshoot: en cada fila suman `events − no_os`.
+
+**Cómo se leen (para el tablero).** Existencia: `(events − no_os) / events`. Calidad con `k`: eventos con
+`osv ≥ k` (la suma de los tramos desde `k`, un borde) sobre `events − no_os`; «el costo» es
+`ge_cost / (events − no_os)`. Resumen: el producto de las dos. Una casilla con menos de 100 eventos no
+se lee. **`ge_cost` y `ge_fee` son techos:** suponen entrar en la confirmación y salir en el extremo
+exacto, no son una ventaja operable. Cuando exista `breakeven.parquet` (ITSC-441) con el mismo `cost`,
+su conteo de `be_reached` debe igualar a `ge_cost`.
+
+**Memoria.** Un row group a la vez, con siete columnas. Un archivo deja solo sus conteos (unas cuantas
+semanas, meses y tramos); el hilo principal los suma por θ y, al cerrarlo, los pasa a columnas Arrow: el
+estado crece con las filas de salida, no con los eventos.
+
+**En local.** `uv run layers/ops_tools/scripts/l3_overshoot_census.py --cost 0.002002 --fee 0.001
+--catalog <thetas.yaml> --events-root <raíz L2 hive> --analysis-root /tmp/analysis --from 2023-03 --to 2023-04`.
+Las pruebas: `uv run pytest layers/ops_tools/tests/test_l3_overshoot_census.py`.
 
 ### La trampa del 403 por prefijo
 
