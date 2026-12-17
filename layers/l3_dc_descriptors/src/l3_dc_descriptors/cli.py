@@ -36,6 +36,7 @@ from l3_dc_descriptors.frontier import (
     family_file,
     l2_missing,
     label,
+    list_breakeven,
     list_l2,
     list_summaries,
     scan_frontiers,
@@ -46,17 +47,20 @@ from l3_dc_descriptors.landing import last_consolidated
 from l3_dc_descriptors.memory import tune_allocators
 from l3_dc_descriptors.pipeline import process_unit
 from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
     FAMILY,
     FIT_FAMILY,
     PATH_FAMILY,
     SPECTRUM_FAMILY,
+    cost_text,
 )
 from l3_dc_descriptors.summarize import MAX_META_WORKERS
 from l3_dc_descriptors.thetas import ThetasError, load_thetas
 from l3_dc_descriptors.unit_process import run_unit
 
 MODES = ("backfill", "monthly")
-FAMILIES = (FAMILY, PATH_FAMILY, FIT_FAMILY, SPECTRUM_FAMILY)
+FAMILIES = (FAMILY, PATH_FAMILY, FIT_FAMILY, SPECTRUM_FAMILY, BREAKEVEN_FAMILY)
+EXTENDED_ROOT_VAR = "L2E_ROOT"
 EXIT_USAGE = 2
 ROOT_VARS = (
     "L3_LANDING_ROOT",
@@ -164,8 +168,48 @@ def _trim_min_s(env: Mapping[str, str]) -> float | None:
         raise UsageError(str(error)) from None
 
 
+def _breakeven_args(
+    args: argparse.Namespace, env: Mapping[str, str]
+) -> tuple[str | None, str | None]:
+    """`(cost, raíz de L2e)` de la corrida: los de `breakeven` o `(None, None)` en otra familia.
+
+    Se valida antes de leer nada. `--cost` es obligatorio con `breakeven`, no tiene valor por
+    defecto, y se rechaza con otra familia. La raíz viene de `--extended-root` o de `L2E_ROOT`.
+    """
+    if args.family != BREAKEVEN_FAMILY:
+        if args.cost is not None:
+            raise UsageError(
+                f"--cost es solo de --family {BREAKEVEN_FAMILY}: con {args.family!r} no aplica"
+            )
+        return None, None
+    if args.cost is None:
+        raise UsageError(
+            f"--family {BREAKEVEN_FAMILY} exige --cost <c> (0 < c < 1, hasta 8 decimales, "
+            "por ejemplo 0.002)"
+        )
+    try:
+        cost = cost_text(args.cost)
+    except ValueError as error:
+        raise UsageError(
+            f"--cost: {error}. Se espera un decimal con 0 < cost < 1 y a lo más 8 decimales "
+            "(por ejemplo 0.002)"
+        ) from None
+    root = args.extended_root or env.get(EXTENDED_ROOT_VAR)
+    if not root:
+        raise UsageError(
+            f"--family {BREAKEVEN_FAMILY} necesita su raíz: --extended-root o la variable "
+            f"{EXTENDED_ROOT_VAR} (ruta local o gs://)"
+        )
+    return cost, root
+
+
 def _context(
-    mode: str, series_start: Month, env: Mapping[str, str], family: str
+    mode: str,
+    series_start: Month,
+    env: Mapping[str, str],
+    family: str,
+    cost: str | None = None,
+    extended_root: str | None = None,
 ) -> RunContext:
     missing = [name for name in ROOT_VARS if not env.get(name)]
     if missing:
@@ -174,6 +218,8 @@ def _context(
         mode=mode,
         run_id=str(uuid.uuid4()),
         family=family,
+        cost=cost,
+        extended_root=extended_root,
         image_version=_image_version(env),
         series_start=series_start,
         landing_root=env["L3_LANDING_ROOT"],
@@ -337,6 +383,8 @@ def _scan(
         summaries,
         workers,
         reader,
+        None if ctx.extended_root is None else str(ctx.extended_root),
+        ctx.cost,
     )
     logger.info(
         "fronteras: %d archivos verificados (%d pies leídos) de %d θ con %d lectores en %.1f s",
@@ -691,7 +739,21 @@ def _parser() -> argparse.ArgumentParser:
         "--family",
         default=FAMILY,
         help=f"familia de descriptores: {', '.join(FAMILIES)} (por defecto {FAMILY!r}). "
-        f"{PATH_FAMILY!r}, {FIT_FAMILY!r} y {SPECTRUM_FAMILY!r} necesitan 'summaries.parquet' del mes",
+        f"{PATH_FAMILY!r}, {FIT_FAMILY!r}, {SPECTRUM_FAMILY!r} y {BREAKEVEN_FAMILY!r} necesitan "
+        "'summaries.parquet' del mes; este último, además, --cost y --extended-root",
+    )
+    parser.add_argument(
+        "--cost",
+        metavar="C",
+        help=f"solo con --family {BREAKEVEN_FAMILY}, obligatorio: el costo de operar como fracción "
+        "del precio de confirmación, 0 < C < 1 y a lo más 8 decimales (p. ej. 0.002). Cada costo "
+        "escribe en su directorio cost=<C>",
+    )
+    parser.add_argument(
+        "--extended-root",
+        metavar="RAÍZ",
+        help=f"solo con --family {BREAKEVEN_FAMILY}: la raíz propia de L2e (ruta local o gs://) "
+        f"donde cuelga cost=<C>/theta=<t>/...; si falta, {EXTENDED_ROOT_VAR}",
     )
     parser.add_argument(
         "--force",
@@ -743,7 +805,8 @@ def main(
                 f"la unidad {start[0]:04d}-{start[1]:02d} es anterior a "
                 f"la serie ({declared})"
             )
-        ctx = _context(args.mode, series_start, env, args.family)
+        cost, extended_root = _breakeven_args(args, env)
+        ctx = _context(args.mode, series_start, env, args.family, cost, extended_root)
         asset = Unit(*start, asset=args.asset)
         catalog = _catalog(args, env, ctx, asset)
         thetas = _select(catalog, args.thetas)
@@ -756,11 +819,12 @@ def main(
     # `summaries.parquet` de cada mes: el esqueleto de las demás familias (§7.3) y la base de
     # su frontera. El resto de los archivos de la familia, si es otra, se lista aparte.
     summaries = list_summaries(summaries_root, asset.key)
-    listed = (
-        summaries
-        if args.family == FAMILY
-        else list_summaries(summaries_root, asset.key, args.family)
-    )
+    if args.family == FAMILY:
+        listed = summaries
+    elif args.family == BREAKEVEN_FAMILY:
+        listed = list_breakeven(str(ctx.extended_root), asset.key, str(ctx.cost))
+    else:
+        listed = list_summaries(summaries_root, asset.key, args.family)
     _report_drift(ctx, asset, catalog, summaries)
     l2 = list_l2(events_root, asset.key)
     forced = args.force
