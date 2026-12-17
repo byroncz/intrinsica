@@ -496,8 +496,8 @@ de la pared de la corrida completa y runbook:
 | `dc-descriptors` | `objectUser` | `l3/` y `l2e/` | descriptores (`summaries.parquet`) y, desde ITSC-444, `breakeven.parquet` (familia L2e) |
 | `dq-findings` | `objectUser` | `l3/` | hallazgos de DQ |
 
-Escribir fuera de esos prefijos da 403. Lo comprueba `permisos.py` del job `ops-script`
-(`16 de 16`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
+Escribir fuera de esos prefijos da 403. `permisos.py` del job `ops-script` (`16 de 16`)
+lo comprueba para `l3/` de `dc-descriptors` y para `dq-findings/l3/`; no cubre `l2e/`
 (ver el [runbook de operación ad hoc](../docs/runbooks/operacion-ops.md)).
 
 **El bucket de L3 es `dc-descriptors`, no `frames`.** ITSC-334 reutilizó el bucket
