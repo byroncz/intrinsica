@@ -846,7 +846,7 @@ def summarize_month(
     (`<raíz>/.../asset=<a>/cost=<c>/theta=<t>/...`); antes de leer nada se validan y se declara `cost`
     en el pie del archivo. Cada row group sellado se verifica contra L2 antes de escribirse
     (`BreakevenEvents.verify`): si falla, la unidad termina con `BreakevenMismatch` y no publica nada.
-    T, A y F corren la misma pasada con su motor
+    T, A, F y L2e corren la misma pasada con su motor
     (T con `SILENCE_US`; F con `SPECTRUM_BUDGET_TICKS`, que declara en los metadatos del archivo y
     cuyos eventos sobre el presupuesto deja en `ThetaResult.over_budget`; A, sin parámetros), repiten el esqueleto de `summaries.parquet` del mes, que debe existir (§7.3),
     y no concilian ticks: ya los conciliaba S.

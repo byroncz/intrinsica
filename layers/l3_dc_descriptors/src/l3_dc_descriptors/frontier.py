@@ -153,7 +153,7 @@ def list_partitions(
 
 
 def family_file(family: str) -> str:
-    """El archivo de la familia en la partición: `summaries`, `path`, `fit` o `spectrum` más `.parquet`."""
+    """El archivo de la familia en la partición: `summaries`, `path`, `fit`, `spectrum` o `breakeven` más `.parquet`."""
     return f"{family}.parquet"
 
 
