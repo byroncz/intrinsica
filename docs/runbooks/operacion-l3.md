@@ -1,4 +1,4 @@
-# Runbook: operación de L3 (backfill histórico y de las familias T, A y F, lectura de fallos, cascada, cadena mensual, volumen y costo, perfil de una unidad, hilos de la unidad, verificación cruzada, comparación de corridas, vista derived, sonda de la verificación de la frontera)
+# Runbook: operación de L3 (backfill histórico y de las familias T, A, F y L2e, lectura de fallos, cascada, cadena mensual, volumen y costo, perfil de una unidad, hilos de la unidad, verificación cruzada, comparación de corridas, vista derived, sonda de la verificación de la frontera)
 
 Lo ejecuta el humano desde *Actions → Run job* y Cloud Shell; ningún agente
 dispara `terraform.yml` ni `run-job.yml`. Dice cómo se opera L3 una vez construido
@@ -12,6 +12,9 @@ Fechas calculadas al **2026-10-15**. Si lo ejecutas otro día, recalcula el
 rango con la sección siguiente.
 
 ## Cambios requeridos
+
+**ITSC-444 (sin cambio de código de L3; la imagen es la 0.28.0 de ITSC-441): el apply del stack `l3` va primero, el Deploy si la 0.28.0 aún no está desplegada, y después la corrida de breakeven.**
+El apply de `l3` (lo aprueba el humano) agrega `L2E_ROOT` = `gs://<proyecto>-dc-descriptors/l2e` al `env` de los seis jobs y el acceso a `l2e/` del bucket `dc-descriptors` (una condición de IAM por modo: el acceso es por prefijo, y sin `l2e/` el job escribiría con 403). No crea bucket ni job, y no toca imagen, recursos ni timeouts. El plan debe mostrar solo eso. Antes de la corrida la imagen desplegada de L3 debe ser ≥ 0.28.0, la primera con `--family breakeven`; si el job corre una anterior, la CLI sale con 2 por `--family` o `--cost` desconocidos y no escribe nada. Después, ver «Backfill de la familia L2e».
 
 **ITSC-415 (solo infraestructura; la imagen de L3 no cambia): dos applies, en este orden, que lanza el humano.**
 Primero `l3` (crea el job `l3-monthly-spectrum`, 32 GiB y 8 vCPU, `timeoutSeconds: 7200`, `args` `--mode monthly --family spectrum`, `L3_INFLIGHT_BYTES` = `4294967296`, y sube `l3-monthly-fit` de 7 500 s a `timeoutSeconds: 9000`) y después `l1` (el workflow encadena `l3-monthly-spectrum` y recibe `run.invoker` sobre él y `run.viewer` sobre `l3-monthly-fit`, que ahora espera). Si `l1` va primero, falla: el IAM se da sobre un job que debe existir. El plan de `l3` debe mostrar solo el job, su service account y el timeout de `l3-monthly-fit`; `l3-backfill` no se toca (la pared de F, 12 088 s, no pasa de 28 800 s). El de `l1`, solo el IAM nuevo y el workflow. Después, prueba `l3-monthly-spectrum` solo desde *Cloud Run → Jobs → l3-monthly-spectrum → Ejecutar* (toma el mes anterior; no desde *Run job*: `l3-monthly` con `family` = `spectrum` corre en 4 GiB, que no alcanzan para F) o con `l1-monthly-close` del mes en curso: `spectrum.parquet` del mes para los 50 θ y `summaries_summary` de la familia `spectrum` en los hallazgos. Pega el enlace del run en la card.
@@ -156,10 +159,13 @@ orden. `l3-monthly` resume un mes.
 | `l3-monthly-spectrum` | **No está en la lista de *Run job***: la cadena mensual lo corre solo, después de `l3-monthly-fit` (ITSC-415). **No se lanza como `l3-monthly` con `family` = `spectrum`**: ese corre en 4 GiB y F pide 32 GiB. A mano, *Cloud Run → Jobs → l3-monthly-spectrum → Ejecutar* (el mes anterior) o, para un mes puntual o rezagado, `l3-backfill-spectrum` | Igual que `l3-monthly` | Igual que `l3-monthly`: no lo admite |
 
 `series_start` vacío usa el del stack. `family` (solo `l3-backfill`, `l3-monthly` y `l3-backfill-spectrum`;
-`summaries` por defecto, `path`, `fit` o `spectrum`) agrega `--family=<f>`; los demás jobs rechazan `path`, `fit` y `spectrum`.
+`summaries` por defecto, `path`, `fit`, `spectrum` o `breakeven`) agrega `--family=<f>`; los demás jobs rechazan `path`, `fit`, `spectrum` y `breakeven`.
+`cost` (ITSC-444) agrega `--cost=<c>` y es **obligatoria con `breakeven`, que solo corre en `l3-backfill` y `l3-monthly`**:
+el workflow la rechaza con cualquier otra familia, y con `breakeven` sin `cost` o con un valor que no sea un decimal
+con `0 < c < 1` y a lo más 8 decimales, antes de lanzar y de gastar una ejecución. `l3-backfill-spectrum` no admite `breakeven`.
 El workflow no expone `--thetas`: por *Run job* siempre corren los 50 θ del catálogo.
-Las familias `path`, `fit` y `spectrum` necesitan `summaries.parquet` del mes: se lanzan después de la de
-`summaries` (ver «Backfill de la familia T», «Backfill de la familia A» y «Backfill de la familia F»). No lances a mano el mismo mes y modo que Scheduler esté ejecutando,
+Las familias `path`, `fit`, `spectrum` y `breakeven` necesitan `summaries.parquet` del mes: se lanzan después de la de
+`summaries` (ver «Backfill de la familia T», «Backfill de la familia A», «Backfill de la familia F» y «Backfill de la familia L2e»). No lances a mano el mismo mes y modo que Scheduler esté ejecutando,
 ni dos `l3-backfill` a la vez.
 
 Al final, el run vuelca los logs de la ejecución y un resumen (estado, tareas,
@@ -452,6 +458,90 @@ la regla de TRD-L2 §10.2 (la de F, 12 088 s, no pasó: ITSC-415 no lo toca).
 Tras el apply del stack `l3` con la imagen nueva (lo lanza el humano), pega en la card el
 resultado: pared total, mes más lento, `rss_peak_mib` máximo, `inflight_ticks_max` máximo, conteo
 de `event_over_budget` y el enlace al run. La hija 4 los registra en TRD-L3 §10.2.
+
+### Backfill de la familia L2e (`breakeven`, ITSC-444)
+
+La familia L2e escribe `breakeven.parquet`: por evento, el primer tick del overshoot que cubre el costo de
+operar ([TRD-L3 §7.2.4](../TRD/l3.md#724-salida--breakevenparquet-familia-l2e), ADR-L3-20). Depende de una
+comisión, así que **no vive en el lago de L3**: cuelga de su propia raíz, `L2E_ROOT`
+(`gs://<proyecto>-dc-descriptors/l2e`, el mismo bucket con otro prefijo), con un directorio `cost=<c>` entre el
+activo y el θ:
+
+```text
+gs://<proyecto>-dc-descriptors/l2e/provider=binance/market=spot/asset=BTCUSDT/cost=0.00200200/theta=<t>/year=YYYY/month=MM/breakeven.parquet
+```
+
+Como T, A y F, **repite el esqueleto** de `summaries.parquet` y va **después** de S. Corre en `l3-backfill`
+(2 vCPU, 4 GiB, 43 200 s), sin job propio. La comisión **no está escrita en ningún sitio del código ni del
+stack**: la decide el humano al lanzar.
+
+**Entradas de *Run job*.**
+
+| Entrada | Valor |
+|---|---|
+| `job` | `l3-backfill` |
+| `family` | `breakeven` |
+| `cost` | La comisión como fracción del precio de confirmación, `0 < c < 1` y a lo más 8 decimales. Para 0,1 % por lado en subidas: `0.00200200` (la cifra que da la card; sale de 1,001 / 0,999 − 1 ≈ 0,002002). El valor lo decide el humano |
+| `from`, `to`, `force` | Vacíos. La frontera de cada `(cost, θ)` decide desde dónde avanza |
+| `series_start` | Vacío (el del stack, 2017-08) |
+
+**¿Cabe en el job? Sí, con margen.** La cifra de la card 1 (TRD-L3 ADR-L3-20, «Medición») es del **motor** solo:
+breakeven cuesta del orden de una décima parte de S, y el costo en el job lo domina leer los row groups de L1,
+el mismo de S. No es una pared de job y la card 2 no midió una. Por eso la estimación parte de las únicas paredes
+de job medidas y toma la cota alta:
+
+| Parte | Cifra | De dónde sale |
+|---|---|---|
+| Pasada de lectura y escritura de 110 meses × 50 θ (corte 2026-09) | **≤ 6 638 s** | La de S (ITSC-378, 2 vCPU, 4 GiB), la mayor de las medidas con este tamaño (T midió 5 881 s, ITSC-395). Breakeven lee los mismos row groups, escribe 6 columnas en vez de las de S y su motor cuesta ≈ 1/10 |
+| Verificación de la frontera al empezar | **≤ 1 316 s** | Lo medido para una familia distinta de S con 64 lectores (ITSC-420). Una comisión nueva no tiene archivos propios, así que solo verifica la serie de S (el techo); con 8 lectores y el cliente de Google midió 166,4 s (ITSC-424) |
+| **Pared estimada** | **≤ 7 954 s** (≈ 2,2 h) | La suma. Cada mes nuevo del rango suma ≈ 1 % |
+
+| Comparación | Límite | Veces que cabe la estimación |
+|---|---|---|
+| `timeoutSeconds` de `l3-backfill` | 43 200 s | **5,4** (la regla de TRD-L2 §10.2 pide al menos 1,5) |
+| Espera de `run-job.yml` en Actions | 21 600 s (6 h) | **2,7** |
+
+Para pasar las 6 h de Actions, breakeven tendría que costar unas **3,0 veces** la pasada de S, y para llegar al
+timeout del job, **6,3 veces**: con el motor en una décima parte, no es un resultado verosímil. Es una
+estimación, no una medición; la pared real sale de la corrida y se compara contra esta. **Si la corrida pasa de
+21 600 s**, el run de Actions muere con la ejecución viva en Cloud Run: sigue el procedimiento de «El backfill de
+A no cabe en las 6 h que espera Actions» y **no la relances**. Si pasa de 43 200 s o muere por memoria
+(signal 9), no se cambia el dimensionamiento por cuenta propia: se bloquea la card con la cifra y decide el
+arquitecto. En memoria no se espera problema: S tuvo 2 053,8 MiB de pico de 4 096, y la verificación al
+escribir suma 49 B por evento de un row group aún no escrito, contados en `L3_INFLIGHT_BYTES`.
+
+**Orden.**
+
+1. `l3-backfill` con `family` = `summaries` y los valores por defecto, hasta que termine con código 0 (S al día).
+2. `l3-backfill` con `family` = `breakeven` y `cost` = la comisión, **sin `from` ni `to`**.
+3. Al terminar, el *Summary* y los `unit_timing` (`details.family` = `breakeven`, `details.cost`) traen la pared
+   total, el mes más lento y el `rss_peak_mib` máximo. Compártelos con el arquitecto, junto a la estimación de arriba.
+
+**Cómo saber que terminó bien.**
+
+- La ejecución termina con **código 0** y *Estado: Exitosa* en el *Summary*; sin hallazgos `error` ni
+  `family_skeleton_missing` (si falta `summaries.parquet` de un mes, el θ sale del rango y la corrida termina con
+  código 1: corre S y relanza los mismos inputs).
+- La línea final `backfill: N meses procesados, K saltados por estar al día, de M en el rango` dice `N = M`
+  en una comisión nueva (`K = 0`; `M` son los meses del rango, 110 con corte 2026-09): ningún mes se dio por hecho sin serlo.
+- Hay un `breakeven.parquet` por θ y mes, **50 × M** (5 500 con 110 meses), bajo `.../cost=<c>/`; se cuentan con
+  `gcloud storage ls -r "gs://<proyecto>-dc-descriptors/l2e/provider=binance/market=spot/asset=BTCUSDT/cost=<c>/**/breakeven.parquet" | wc -l`
+  en Cloud Shell.
+- **Relanzar los mismos inputs termina con 0 sin escribir nada** (`N = 0`): la frontera de cada `(cost, θ)` ya
+  llegó al último mes. Es la prueba de idempotencia, y de que el pie de cada archivo declara el `cost` de la corrida.
+- Un fallo `BreakevenMismatch` (código 1) es la verificación al escribir contra L2
+  ([TRD-L3 §9.5](../TRD/l3.md#95-verificación-al-escribir-de-breakevenparquet-itsc-441)): el mes no se publica, no se
+  arregla relanzando y se lee con «Leer un fallo».
+
+**Otra comisión sin pisar la anterior.** Lanza lo mismo con otro `cost`: cada valor escribe en su propio directorio
+`cost=<c>` y tiene su frontera, así que arranca en 2017-08 y no toca los archivos de la comisión anterior. Los
+directorios llevan el costo con 8 decimales: `0.002` y `0.00200000` son el **mismo** directorio, y una corrida con
+ese valor continúa desde la frontera de la existente, no la duplica. Dos comisiones se corren una a la vez (no dos
+`l3-backfill` simultáneos), y cada una necesita su pasada completa (la estimación de arriba). **No uses `force`** salvo que quieras
+reescribir una comisión: con `from` vacío el workflow lo rechaza, y con `from` reprocesa desde ahí **esa** comisión.
+
+Tras el apply del stack `l3` (lo aprueba el humano), pega en la card el resultado del paso 2: pared total, mes más
+lento, `rss_peak_mib` máximo, la comisión usada y el enlace al run.
 
 ### Timeouts: la regla de TRD-L2 §10.2 con 2 vCPU (ITSC-352)
 

@@ -474,6 +474,18 @@ común), porque un mes cualquiera puede cerrar un evento gigante (ver «Timeout 
 `l3_dc_descriptors:<VERSION>`, de `layers/l3_dc_descriptors/VERSION`. Diseño y
 decisiones en [TRD-L3 §11](../docs/TRD/l3.md#11-operaciones).
 
+**La familia L2e (`breakeven`, ITSC-444) no agrega job ni bucket.** Corre en `l3-backfill` y `l3-monthly` con `--family breakeven --cost <c>`
+(las entradas `family` y `cost` de `run-job.yml`). El `env` común de los seis modos gana `L2E_ROOT =
+"gs://${local.buckets["dc-descriptors"]}/l2e"`: la raíz propia de la familia, de la que cuelga
+`provider=…/asset=…/cost=<c>/theta=<t>/year=YYYY/month=MM/breakeven.parquet`. La frontera de la familia es por
+`(cost, θ)`: cada comisión es un directorio `cost=<c>` y ninguna pisa a otra; el valor de la comisión no está
+en el stack ni en el código, lo elige el humano al lanzar. Como el acceso de `dc-descriptors` es por prefijo,
+el apply agrega `l2e/` a `l3/`: sin él el job leería bien pero fallaría con 403 al escribir. El plan de `l3`
+debe mostrar solo `L2E_ROOT` en el `env` de los seis jobs y un `google_storage_bucket_iam_member` nuevo por
+modo (el de `l2e/` sobre `dc-descriptors`); ni la imagen ni los recursos ni los timeouts cambian. Estimación
+de la pared de la corrida completa y runbook:
+[Backfill de la familia L2e](../docs/runbooks/operacion-l3.md#backfill-de-la-familia-l2e-breakeven-itsc-444).
+
 **Buckets y accesos.** Las cuatro cuentas tienen el mismo acceso y nada más:
 
 | Bucket | Rol | Prefijo | Para qué |
@@ -481,10 +493,10 @@ decisiones en [TRD-L3 §11](../docs/TRD/l3.md#11-operaciones).
 | `landing` | `objectViewer` | `l1/` | `consolidated.parquet` de L1 |
 | `dc-events` | `objectViewer` | `l2/` | eventos y carry-over de L2 |
 | `manifest` | `objectViewer` | `l2/` | catálogo de θ (`l2/thetas.yaml`) |
-| `dc-descriptors` | `objectUser` | `l3/` | descriptores (`summaries.parquet`) |
+| `dc-descriptors` | `objectUser` | `l3/` y `l2e/` | descriptores (`summaries.parquet`) y, desde ITSC-444, `breakeven.parquet` (familia L2e) |
 | `dq-findings` | `objectUser` | `l3/` | hallazgos de DQ |
 
-Escribir fuera de `l3/` da 403. Lo comprueba `permisos.py` del job `ops-script`
+Escribir fuera de esos prefijos da 403. Lo comprueba `permisos.py` del job `ops-script`
 (`16 de 16`), que ahora incluye la escritura en `dc-descriptors` y en `dq-findings/l3/`
 (ver el [runbook de operación ad hoc](../docs/runbooks/operacion-ops.md)).
 
