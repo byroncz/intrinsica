@@ -122,6 +122,9 @@ con.execute("SELECT * FROM extended").fetchall()
 - `events` y `breakeven` aceptan las mismas tres formas que en `load_derived`: tabla de PyArrow,
   ruta a un `.parquet` o ruta a una raíz hive (se leen solo los `events.parquet` y
   `breakeven.parquet`).
+- La raíz de `breakeven` es `.../asset=<a>/cost=<c>` (L2e cuelga `cost=<c>` entre `asset=` y
+  `theta=`), o una más alta con un solo directorio `cost=`. Una raíz con dos directorios `cost=`
+  falla con `ValueError`: los archivos traen costos distintos.
 - `cost` sale del metadato `cost` de los archivos `breakeven.parquet`. Si dos archivos traen valores
   distintos, o uno no lo trae, falla con `ValueError`. Con una tabla en memoria, `cost` es obligatorio
   (una fracción `0 < cost < 1` con 8 decimales como máximo); con una ruta, si se pasa, debe ser el

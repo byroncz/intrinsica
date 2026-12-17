@@ -991,18 +991,23 @@ con `ValueError` si un archivo no lo trae o si dos traen valores distintos, y si
 con una ruta, debe ser el mismo. Con una tabla en memoria, `cost` es obligatorio. En todos los casos
 debe cumplir `0 < cost < 1` con 8 decimales como máximo.
 
+**Raíz de `breakeven`.** Un costo por raíz: la ruta L2e lleva `cost=<c>` entre `asset=` y `theta=`
+(ver [Ruta y frontera de `breakeven.parquet`](#ruta-y-frontera-de-breakevenparquet)), así que la raíz que se
+pasa a `load_extended` es `.../asset=<a>/cost=<c>` o una más alta que contenga un solo directorio
+`cost=<c>`. Una raíz con dos directorios `cost=` falla con `ValueError` (`cost distinto`), porque
+los archivos traen costos distintos.
+
 ```python
 import duckdb
 from dc_views import EXTENDED_VERSION, load_extended
 
 con = duckdb.connect()
-partition = (
-    "provider=binance/market=spot/asset=BTCUSDT/theta=0.00098052/year=2026/month=09"
-)
+asset = "provider=binance/market=spot/asset=BTCUSDT"
+theta_month = "theta=0.00098052/year=2026/month=09"
 load_extended(
     con,
-    f"<raíz L2>/{partition}/events.parquet",
-    f"<raíz L2e>/{partition}/breakeven.parquet",
+    f"<raíz L2>/{asset}/{theta_month}/events.parquet",
+    f"<raíz L2e>/{asset}/cost=0.00200000/{theta_month}/breakeven.parquet",
 )
 extended = con.execute("SELECT * FROM extended").to_arrow_table()
 ```

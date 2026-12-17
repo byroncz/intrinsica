@@ -235,35 +235,63 @@ def test_cost_from_file_metadata(tmp_path):
         load_extended(con, e, b, "0.003")
 
 
+ASSET = "provider=binance/market=spot/asset=BTCUSDT"
+THETA = "theta=0.01000000"
+
+
 def _root(tmp_path, costs):
+    """L2e con la ruta real `asset=/cost=<c>/theta=`; `costs` es `{(directorio cost, mes): metadato}`."""
     pairs = [CASES["simple"][0], CASES["no_llega"][0]]
     events, breakeven = _tables(pairs)
-    base = "provider=binance/market=spot/asset=BTCUSDT/theta=0.01000000"
-    for month, cost in costs.items():
+    for (cost_dir, month), cost in costs.items():
         _write(
-            tmp_path / "l2e" / base / f"year=2026/month={month}/breakeven.parquet",
+            tmp_path
+            / "l2e"
+            / ASSET
+            / f"cost={cost_dir}"
+            / THETA
+            / f"year=2026/month={month}/breakeven.parquet",
             breakeven,
             cost,
         )
-    _write(tmp_path / "l2" / base / "year=2026/month=09/events.parquet", events, None)
+    _write(
+        tmp_path / "l2" / ASSET / THETA / "year=2026/month=09/events.parquet",
+        events,
+        None,
+    )
     return tmp_path / "l2", tmp_path / "l2e"
 
 
 def test_cost_from_a_root_with_equal_values(tmp_path):
-    events, root = _root(tmp_path, {"09": "0.00200000", "10": "0.002"})
+    costs = {("0.00200000", "09"): "0.00200000", ("0.00200000", "10"): "0.002"}
+    events, root = _root(tmp_path, costs)
     con = duckdb.connect()
-    load_extended(con, events, root)
-    assert _row(con, 1)["cost"] == Decimal(COST)
+    # La raíz de activo y la del directorio `cost=<c>` dan lo mismo.
+    for source in (root / ASSET, root / ASSET / "cost=0.00200000"):
+        load_extended(con, events, source)
+        assert _row(con, 1)["cost"] == Decimal(COST)
 
 
 def test_two_files_with_different_cost_fail(tmp_path):
-    events, root = _root(tmp_path, {"09": "0.00200000", "10": "0.00300000"})
+    costs = {("0.00200000", "09"): "0.00200000", ("0.00200000", "10"): "0.00300000"}
+    events, root = _root(tmp_path, costs)
     with pytest.raises(ValueError, match="cost distinto"):
-        load_extended(duckdb.connect(), events, root)
+        load_extended(duckdb.connect(), events, root / ASSET)
+
+
+def test_two_cost_directories_under_one_root_fail(tmp_path):
+    costs = {("0.00200000", "09"): "0.00200000", ("0.00300000", "09"): "0.00300000"}
+    events, root = _root(tmp_path, costs)
+    with pytest.raises(ValueError, match="cost distinto"):
+        load_extended(duckdb.connect(), events, root / ASSET)
+    # Con la raíz de un solo `cost=<c>` carga.
+    con = duckdb.connect()
+    load_extended(con, events, root / ASSET / "cost=0.00300000")
+    assert _row(con, 1)["cost"] == Decimal("0.003")
 
 
 def test_file_without_cost_metadata_fails(tmp_path):
-    events, root = _root(tmp_path, {"09": None})
+    events, root = _root(tmp_path, {("0.00200000", "09"): None})
     with pytest.raises(ValueError, match="metadato `cost`"):
         load_extended(duckdb.connect(), events, root)
 
