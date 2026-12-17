@@ -158,9 +158,7 @@ class SealedWriters:
                     self._thetas[position], sealed, self._family
                 )
                 verifier = self._verifiers[position]
-                if verifier is not None and (
-                    detail := verifier.verify(index, batch)
-                ):
+                if verifier is not None and (detail := verifier.verify(index, batch)):
                     raise BreakevenMismatch(self._texts[position], self._month, detail)
                 self._writers[position].write_row_group(batch)
             self._over[position].extend(native.over_budget(sealed))

@@ -183,8 +183,14 @@ class BreakevenEvents(L2Events):
         got = np.flatnonzero(reached)
         if not got.size:
             return None
-        be_id = batch.column("be_agg_trade_id").fill_null(0).to_numpy(zero_copy_only=False)[got]
-        be_time = batch.column("be_time").fill_null(0).to_numpy(zero_copy_only=False)[got]
+        be_id = (
+            batch.column("be_agg_trade_id")
+            .fill_null(0)
+            .to_numpy(zero_copy_only=False)[got]
+        )
+        be_time = (
+            batch.column("be_time").fill_null(0).to_numpy(zero_copy_only=False)[got]
+        )
         be_price = _low_words(batch.column("be_price"))[got]
         checks = (
             (
@@ -237,5 +243,3 @@ class BreakevenEvents(L2Events):
             )
             result[i] = exact * int(sign[i]) >= 0
         return result
-
-
