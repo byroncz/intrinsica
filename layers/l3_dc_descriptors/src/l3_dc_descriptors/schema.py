@@ -168,12 +168,19 @@ BREAKEVEN_SCHEMA = pa.schema(
 def cost_scaled(cost: Decimal | str) -> int:
     """`cost` (fracción del precio de confirmación) como entero en escala 10⁸ para el motor.
 
-    Falla con `ValueError` si no es exacto a 8 decimales o no cumple `0 < cost < 1`: el motor
-    rechaza lo mismo, pero aquí el error nombra el valor que escribió el operador.
+    Falla con `ValueError` si no es un decimal ("0,002", "abc"), no es exacto a 8 decimales o no
+    cumple `0 < cost < 1`: el motor rechaza lo mismo, pero aquí el error nombra el valor que
+    escribió el operador.
     """
-    value = Decimal(cost)
-    scaled = value.scaleb(8)
-    if scaled != scaled.to_integral_value():
+    try:
+        value = Decimal(cost)
+        scaled = value.scaleb(8)
+        exact = scaled == scaled.to_integral_value()
+    except (
+        ArithmeticError
+    ) as error:  # `decimal.InvalidOperation`: "0,002", "abc", "snan"
+        raise ValueError(f"cost {cost!r} no es un número decimal") from error
+    if not exact:
         raise ValueError(f"cost {cost} no es exacto a 8 decimales")
     if not 0 < value < 1:
         raise ValueError(f"cost {cost} debe cumplir 0 < cost < 1")

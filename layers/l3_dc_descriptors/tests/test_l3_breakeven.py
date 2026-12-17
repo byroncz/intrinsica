@@ -346,10 +346,17 @@ def test_the_engine_rejects_a_cost_out_of_range():
         assert error.value.kind == "input"
 
 
-@pytest.mark.parametrize("bad", ["0", "1", "-0.1", "1.5", "0.123456789"])
+@pytest.mark.parametrize(
+    "bad", ["0", "1", "-0.1", "1.5", "0.123456789", "0,002", "abc", "", "snan"]
+)
 def test_cost_scaled_rejects_what_the_engine_would(bad):
     with pytest.raises(ValueError):
         cost_scaled(bad)
+
+
+def test_cost_scaled_names_the_text_the_operator_wrote():
+    with pytest.raises(ValueError, match="0,002"):
+        cost_scaled("0,002")
 
 
 def test_cost_goes_to_the_footer_as_text_of_eight_decimals():
