@@ -7,13 +7,22 @@ demás, y además un costo por cada retorno que guarda: `Engine.buffered_ticks()
 """
 
 import re
+import threading
 import types
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from l3_dc_descriptors import native, summarize
-from l3_dc_descriptors.boundaries import BOUNDARY_ROW_BYTES
-from l3_dc_descriptors.schema import FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY
+from l3_dc_descriptors.boundaries import BOUNDARY_ROW_BYTES, L2Events
+from l3_dc_descriptors.extended import BREAKEVEN_VERIFY_BYTES, BreakevenEvents
+from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
+    FAMILY,
+    FIT_FAMILY,
+    PATH_FAMILY,
+    SPECTRUM_FAMILY,
+)
 
 ENGINE_RS = (
     Path(__file__).parents[3] / "shared" / "dc_descriptors" / "src" / "engine.rs"
@@ -32,6 +41,9 @@ def test_the_constants_are_the_sizes_the_rust_test_pins():
     assert summarize.FIT_STATE_BYTES == rust_size("Partial<FitAcc>") == 672
     assert summarize.PATH_STATE_BYTES == rust_size("Run") == 272
     assert summarize.SPECTRUM_STATE_BYTES == rust_size("SpectrumRun") == 120
+    # `breakeven` (L2e): el estado de un tramo suelto de un evento es una `BreakevenRun` (64 B de
+    # `BreakevenAcc` más los ordinales de la corrida).
+    assert summarize.BREAKEVEN_STATE_BYTES == rust_size("BreakevenRun") == 80
     # Cada retorno guardado es un `f32`.
     assert summarize.SPECTRUM_RETURN_BYTES == rust_size("f32") == 4
 
@@ -51,7 +63,9 @@ def test_each_family_pays_its_state_plus_the_boundary_row():
         FIT_FAMILY: rust_size("Partial<FitAcc>") + BOUNDARY_ROW_BYTES,
         PATH_FAMILY: rust_size("Run") + BOUNDARY_ROW_BYTES,
         SPECTRUM_FAMILY: rust_size("SpectrumRun") + BOUNDARY_ROW_BYTES,
+        BREAKEVEN_FAMILY: rust_size("BreakevenRun") + BOUNDARY_ROW_BYTES,
     }
+    assert summarize.EVENT_BYTES[BREAKEVEN_FAMILY] == 177
     assert summarize.EVENT_BYTES[FIT_FAMILY] == 769
     assert summarize.EVENT_BYTES[PATH_FAMILY] == 369
     assert summarize.EVENT_BYTES[SPECTRUM_FAMILY] == 217
@@ -111,3 +125,33 @@ def test_unclosed_charges_the_boundaries_ahead_at_97_bytes_in_every_family():
     for family in (FAMILY, FIT_FAMILY, PATH_FAMILY, SPECTRUM_FAMILY):
         _, held = summarize._unclosed(FakeEngine(), [feed], family)
         assert held == 600 * summarize.EVENT_BYTES[family] + 400 * BOUNDARY_ROW_BYTES
+
+
+def test_unclosed_charges_breakeven_the_verification_columns_of_every_event():
+    # La verificación anota 49 B por evento desde que lee el row group de L2, también de los `ahead`.
+    assert BREAKEVEN_VERIFY_BYTES == 4 * 8 + 1 + 2 * 8 == 49
+    events, held = summarize._unclosed(FakeEngine(), [FakeFeed()], BREAKEVEN_FAMILY)
+    assert events == 1000
+    assert held == 1000 * (177 + 49)
+    feed = types.SimpleNamespace(position=0, delivered=1000, ahead=400)
+    _, held = summarize._unclosed(FakeEngine(), [feed], BREAKEVEN_FAMILY)
+    assert held == 600 * 177 + 400 * BOUNDARY_ROW_BYTES + 1000 * 49
+
+
+def test_the_verification_figure_is_what_tap_keeps_per_event(monkeypatch):
+    columns = {
+        "confirm_agg_trade_id": pa.array([1, 2], pa.int64()),
+        "extreme_agg_trade_id": pa.array([3, 4], pa.int64()),
+        "confirm_time": pa.array([5, 6], pa.int64()),
+        "extreme_time": pa.array([7, 8], pa.int64()),
+        "direction": pa.array([1, -1], pa.int8()),
+        "confirm_price": pa.array([9, 10], pa.decimal128(38, 0)),
+        "extreme_price": pa.array([11, 12], pa.decimal128(38, 0)),
+    }
+    # Sin archivo de L2: solo se mira lo que `tap` anota, no el esqueleto que `L2Events.tap` arma.
+    monkeypatch.setattr(L2Events, "tap", lambda self, batch: batch)
+    events = BreakevenEvents.__new__(BreakevenEvents)
+    events._pieces, events._kept, events._keep_lock = [], {}, threading.Lock()
+    events._group_rows, events._seen, events._index = [2], 0, 0
+    events.tap(pa.record_batch(columns))
+    assert sum(c.itemsize for c in events._kept[0]) == BREAKEVEN_VERIFY_BYTES

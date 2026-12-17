@@ -289,6 +289,8 @@ def summaries_summary(
         "l2_events_content_hash": l2_events_content_hash,
         "l2_carry_over_content_hash": l2_carry_over_content_hash,
     }
+    if ctx.cost is not None:
+        details["cost"] = ctx.cost
     if unassigned_ticks is not None:
         details["unassigned_ticks"] = unassigned_ticks
     if over_budget_events is not None:
@@ -317,7 +319,11 @@ def unit_timing(ctx: RunContext, unit: Unit, timing: Timing) -> Finding:
         severity=Severity.INFO,
         status=Status.PASS,
         metric_value=round(timing.wall_s, 3),
-        details={"family": ctx.family, **timing.details()},
+        details={
+            "family": ctx.family,
+            **({} if ctx.cost is None else {"cost": ctx.cost}),
+            **timing.details(),
+        },
     )
 
 

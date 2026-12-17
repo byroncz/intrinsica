@@ -733,8 +733,9 @@ operar. No es una propiedad del evento sino de un `cost` (una comisión, externa
 no entra en `events.parquet` ni en `summaries.parquet`: vive en una tabla aparte que se une con L2 por
 `(theta, confirm_agg_trade_id)`. Una fila por evento, en el mismo orden y con los mismos row groups
 que `events.parquet` de L2 del `(θ, mes)`. Los archivos de L2 y de L3 no cambian. **Estado:** el motor
-y este contrato existen (ITSC-440); la capa todavía no escribe el archivo: la CLI
-(`--family breakeven --cost`), su ruta y su frontera son la card siguiente de la Épica.
+y este contrato existen (ITSC-440) y la capa escribe el archivo desde ITSC-441
+(`--family breakeven --cost`; ruta y frontera abajo, en «Ruta y frontera de `breakeven.parquet`»). El stack,
+`run-job` y el runbook son la card siguiente de la Épica.
 
 | Columna | Tipo | Nulable | Descripción |
 |---|---|---|---|
@@ -813,6 +814,35 @@ wide = con.execute(
     f"JOIN read_parquet('{breakeven}') AS b USING (theta, confirm_agg_trade_id)"
 ).to_arrow_table()
 ```
+
+### Ruta y frontera de `breakeven.parquet`
+
+`breakeven.parquet` no vive en el lago de L3: cuelga de una **raíz propia** (`--extended-root` o la variable
+`L2E_ROOT`; ruta local o `gs://`) con un directorio `cost=<c>` entre el activo y el θ:
+
+```text
+<extended-root>/provider=<p>/market=<m>/asset=<a>/cost=<c>/theta=<t>/year=YYYY/month=MM/breakeven.parquet
+```
+
+`<c>` es el costo con **8 decimales** (`cost=0.00200000`; `cost_text`). Otro `cost` escribe en otro
+directorio: dos comisiones conviven y ninguna pisa a la otra. `--cost` es obligatorio con esta familia, no
+tiene valor por defecto y se rechaza con otra; debe cumplir `0 < cost < 1` y ser exacto a 8 decimales. Un valor
+inválido, o la falta de raíz, termina con código 2 antes de leer datos.
+
+- **Esqueleto (ADR-L3-11)**: se escribe con `FamilyWriter`, con las filas, el orden y los row groups de
+  `summaries.parquet` de la partición. Si el mes no tiene `summaries.parquet`, el θ sale del rango con
+  `family_skeleton_missing`, como en `path`, `fit` y `spectrum`.
+- **Frontera por `(cost, θ)`**: la de las demás familias (el fin del prefijo contiguo de meses válidos
+  desde `--series-start`, ITSC-419), pero contada solo sobre los archivos del directorio `cost=<c>` de la
+  corrida; su techo es la frontera de `summaries` del θ. Un archivo es válido si su esquema, `theta`,
+  `state_version` y filas por row group son los de la imagen y su pie declara el mismo `cost` de la corrida.
+  Otra `state_version`, otro esquema u otro `cost` en el pie lo vuelven inválido y hacen retroceder la frontera.
+- **Verificación al escribir**: contra las columnas de L2 del mismo row group, antes de escribirlo. Si
+  `be_reached` no es verdadero exactamente cuando `extreme_price` cumple el nivel, si un cruce sale de
+  `(confirm, extreme]` en id o en tiempo, si `be_price` no cumple el nivel o pasa de `extreme_price`, o si
+  las columnas `be_*` nulables no son nulas exactamente cuando `be_reached` es falso, la unidad termina con
+  error (`BreakevenMismatch`) y no publica el mes.
+- **Linaje y tiempos**: `summaries_summary` y `unit_timing` llevan `family` y `cost` (`"0.00200000"`).
 
 ### Vista `derived`
 
