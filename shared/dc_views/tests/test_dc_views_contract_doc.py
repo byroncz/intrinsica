@@ -9,8 +9,8 @@ from dc_views import (
     load_derived,
     load_extended,
 )
-from test_dc_views_extended import CASES, _tables
 from test_dc_views_derived import EVENTS_SCHEMA, ROWS, SUMMARIES_SCHEMA, _table
+from test_dc_views_extended import CASES, _tables
 
 DOC = Path(__file__).parents[3] / "docs" / "data-contracts.md"
 
@@ -65,9 +65,9 @@ def test_extended_doc_names_the_version():
 def test_extended_doc_has_the_hand_cases():
     # Las seis filas de «Casos a mano» salen de CASES: un caso nuevo exige documentarlo.
     table = _extended_section().split("**Casos a mano**")[1]
-    assert len(re.findall(r"^\| [A-Z][^|]+ \| \d+ \|", table, flags=re.MULTILINE)) == len(
-        CASES
-    )
+    assert len(
+        re.findall(r"^\| [A-Z][^|]+ \| \d+ \|", table, flags=re.MULTILINE)
+    ) == len(CASES)
 
 
 def _extended_view():

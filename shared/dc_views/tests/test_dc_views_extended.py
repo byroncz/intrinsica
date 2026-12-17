@@ -31,27 +31,27 @@ REL = 1e-12
 
 def _pair(ident, reference, direction, extreme, cross, confirm="100"):
     """(evento, fila de breakeven). `extreme` y `cross` son (precio, tiempo); `cross` puede ser None."""
-    event = dict(
-        reference_price=reference,
-        reference_time=0,
-        reference_agg_trade_id=ident - 10,
-        confirm_price=confirm,
-        confirm_time=1000,
-        confirm_agg_trade_id=ident,
-        extreme_price=extreme[0],
-        extreme_time=extreme[1],
-        extreme_agg_trade_id=ident + 5,
-        direction=direction,
-        theta="0.01",
-    )
-    be = dict(
-        theta="0.01",
-        confirm_agg_trade_id=ident,
-        be_reached=cross is not None,
-        be_price=cross[0] if cross else None,
-        be_time=cross[1] if cross else None,
-        be_agg_trade_id=ident + 3 if cross else None,
-    )
+    event = {
+        "reference_price": reference,
+        "reference_time": 0,
+        "reference_agg_trade_id": ident - 10,
+        "confirm_price": confirm,
+        "confirm_time": 1000,
+        "confirm_agg_trade_id": ident,
+        "extreme_price": extreme[0],
+        "extreme_time": extreme[1],
+        "extreme_agg_trade_id": ident + 5,
+        "direction": direction,
+        "theta": "0.01",
+    }
+    be = {
+        "theta": "0.01",
+        "confirm_agg_trade_id": ident,
+        "be_reached": cross is not None,
+        "be_price": cross[0] if cross else None,
+        "be_time": cross[1] if cross else None,
+        "be_agg_trade_id": ident + 3 if cross else None,
+    }
     return event, be
 
 

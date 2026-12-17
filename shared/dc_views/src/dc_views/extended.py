@@ -8,8 +8,9 @@ import duckdb
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
-from dc_views.derived import open_relation
 from pyutils import resolve_fs
+
+from dc_views.derived import open_relation
 
 EXTENDED_VERSION = "1.0.0"
 
@@ -26,7 +27,9 @@ def parse_cost(value: Decimal | str | float, origin: str) -> Decimal:
         scaled = cost.scaleb(8)
         exact = scaled == scaled.to_integral_value()
     except (InvalidOperation, ValueError) as error:
-        raise ValueError(f"cost {value!r} ({origin}) no es un número decimal") from error
+        raise ValueError(
+            f"cost {value!r} ({origin}) no es un número decimal"
+        ) from error
     if not exact:
         raise ValueError(f"cost {value!r} ({origin}) no es exacto a 8 decimales")
     if not 0 < cost < 1:
@@ -61,7 +64,9 @@ def _cost_of_files(source: str | Path) -> Decimal:
         found.setdefault(cost, path)
     if len(found) > 1:
         detail = ", ".join(f"{cost} en {path}" for cost, path in found.items())
-        raise ValueError(f"extended: los archivos breakeven traen cost distinto: {detail}")
+        raise ValueError(
+            f"extended: los archivos breakeven traen cost distinto: {detail}"
+        )
     return next(iter(found))
 
 
@@ -81,12 +86,16 @@ def load_extended(
     """
     if isinstance(breakeven, pa.Table):
         if cost is None:
-            raise ValueError("extended: con breakeven en memoria, `cost` es obligatorio")
+            raise ValueError(
+                "extended: con breakeven en memoria, `cost` es obligatorio"
+            )
         value = parse_cost(cost, "argumento")
     else:
         value = _cost_of_files(breakeven)
         if cost is not None and parse_cost(cost, "argumento") != value:
-            raise ValueError(f"extended: cost {cost} no es el de los archivos ({value})")
+            raise ValueError(
+                f"extended: cost {cost} no es el de los archivos ({value})"
+            )
     con.register("events", open_relation("events", events))
     con.register("breakeven", open_relation("breakeven", breakeven))
     con.register("extended_cost", pa.table({"cost": pa.array([value], _COST_TYPE)}))
