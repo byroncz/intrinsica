@@ -357,3 +357,98 @@ def test_l3_backfill_spectrum_rechaza_otra_familia(family):
     )
     assert out.returncode == 2
     assert "spectrum" in out.stderr
+
+
+# ITSC-444: la familia L2e (breakeven) y su entrada cost.
+def corre(*entrada: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [SCRIPT, *entrada], capture_output=True, text=True, check=False
+    )
+
+
+@pytest.mark.parametrize("job", ["l3-backfill", "l3-monthly"])
+def test_l3_breakeven_pasa_family_y_cost_al_final(job):
+    modo = job.split("-", 1)[1]
+    assert args(job, "", "", "", "", "", "", "breakeven", "0.00200200") == (
+        f"--mode,{modo},--family=breakeven,--cost=0.00200200"
+    )
+
+
+def test_l3_backfill_breakeven_con_rango_conserva_to_force_y_series_start():
+    assert args(
+        "l3-backfill",
+        "2023-03",
+        "2023-03",
+        "true",
+        "2017-08",
+        "",
+        "",
+        "breakeven",
+        "0.002",
+    ) == (
+        "--mode,backfill,--from=2023-03,--to=2023-03,--force,"
+        "--series-start=2017-08,--family=breakeven,--cost=0.002"
+    )
+
+
+def test_l3_monthly_breakeven_de_un_mes_omite_to():
+    assert args(
+        "l3-monthly", "2023-03", "2023-03", "", "", "", "", "breakeven", "0.002"
+    ) == ("--mode,monthly,--from=2023-03,--family=breakeven,--cost=0.002")
+
+
+@pytest.mark.parametrize("family", ["", "summaries", "path", "fit", "spectrum"])
+@pytest.mark.parametrize("job", ["l3-backfill", "l3-monthly"])
+def test_cost_se_rechaza_con_otra_familia(job, family):
+    salida = corre(job, "", "", "", "", "", "", family, "0.002")
+    assert salida.returncode == 2
+    assert "cost" in salida.stderr
+
+
+@pytest.mark.parametrize("family", ["", "summaries", "path", "fit", "spectrum"])
+@pytest.mark.parametrize("job", ["l3-backfill-spectrum", "l2-backfill"])
+def test_cost_con_otra_familia_en_los_demas_jobs_sale_con_2(job, family):
+    assert corre(job, "", "", "", "", "", "", family, "0.002").returncode == 2
+
+
+@pytest.mark.parametrize("job", ["l3-backfill", "l3-monthly"])
+def test_breakeven_sin_cost_se_rechaza(job):
+    salida = corre(job, "", "", "", "", "", "", "breakeven")
+    assert salida.returncode == 2
+    assert "cost" in salida.stderr
+
+
+@pytest.mark.parametrize(
+    "cost",
+    [
+        "0",
+        "0.0",
+        "0.00000000",
+        "1",
+        "1.5",
+        "-0.002",
+        "0.002,--force",
+        "0.002 ",
+        ".002",
+        "2e-3",
+        "0.123456789",
+        "abc",
+    ],
+)
+def test_breakeven_rechaza_un_cost_mal_formado(cost):
+    salida = corre("l3-backfill", "", "", "", "", "", "", "breakeven", cost)
+    assert salida.returncode == 2
+    assert "cost" in salida.stderr
+
+
+def test_l3_backfill_spectrum_no_admite_breakeven():
+    salida = corre("l3-backfill-spectrum", "", "", "", "", "", "", "breakeven", "0.002")
+    assert salida.returncode == 2
+
+
+@pytest.mark.parametrize(
+    "job", ["l1-backfill", "l2-backfill", "viz-tiles", "ops-script"]
+)
+def test_los_demas_jobs_rechazan_breakeven_y_cost(job):
+    assert corre(job, "", "", "", "", "", "", "breakeven", "0.002").returncode == 2
+    assert corre(job, "", "", "", "", "", "", "", "0.002").returncode == 2

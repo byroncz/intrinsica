@@ -31,6 +31,10 @@
 # diferencia de las otras a mano no se lanza como l3-monthly con family = spectrum, que corre en
 # 4 GiB y F pide 32 GiB. Un mes de F se lanza con l3-backfill-spectrum (de 32 GiB, en la
 # lista) o desde Cloud Run con el job l3-monthly-spectrum.
+# La familia L2e (breakeven, ITSC-444) corre en l3-backfill y l3-monthly (4 GiB) con la entrada
+# cost, que pasa a --cost y es obligatoria con ella; con otra familia se rechaza. Escribe en la
+# raíz L2E_ROOT, en cost=<c>/, y necesita el esqueleto de summaries.parquet del mes. Sin job de
+# cadena mensual: es una corrida a mano.
 #
 # ops-script (ITSC-298) no es una capa de datos: corre un script Python de
 # gs://<proyecto>-ops/scripts/ (input script, con args libres en args) y deja
@@ -89,14 +93,19 @@ on:
         type: string
         required: false
       family:
-        description: "Solo l3-backfill, l3-monthly y l3-backfill-spectrum: familia de descriptores que se escribe. summaries (por defecto), path (la familia T), fit (la familia A) o spectrum (la familia F); path, fit y spectrum necesitan summaries.parquet del mes: corre antes el backfill de summaries. El backfill de spectrum se lanza con el job l3-backfill-spectrum (32 GiB; ahí family puede quedar en summaries o en spectrum); l3-monthly con spectrum corre en 4 GiB, que no alcanzan para el cierre de la FFT de F (la pasada mensual de F es el job l3-monthly-spectrum, que no está en esta lista: ITSC-415). Los demás jobs la rechazan si no es summaries"
+        description: "Solo l3-backfill, l3-monthly y l3-backfill-spectrum: familia de descriptores que se escribe. summaries (por defecto), path (la familia T), fit (la familia A), spectrum (la familia F) o breakeven (la familia L2e, ITSC-444: exige cost y solo corre en l3-backfill y l3-monthly); path, fit, spectrum y breakeven necesitan summaries.parquet del mes: corre antes el backfill de summaries. El backfill de spectrum se lanza con el job l3-backfill-spectrum (32 GiB; ahí family puede quedar en summaries o en spectrum); l3-monthly con spectrum corre en 4 GiB, que no alcanzan para el cierre de la FFT de F (la pasada mensual de F es el job l3-monthly-spectrum, que no está en esta lista: ITSC-415). Los demás jobs la rechazan si no es summaries"
         type: choice
         options:
           - summaries
           - path
           - fit
           - spectrum
+          - breakeven
         default: summaries
+        required: false
+      cost:
+        description: "Solo con family = breakeven, donde es obligatorio: el costo de operar como fracción del precio de confirmación, 0 < cost < 1 y a lo más 8 decimales (0.00200200 es 0,1 % por lado en subidas). Cada costo escribe en su directorio cost=<c>, así que otra comisión no pisa la anterior. Con otra familia se rechaza"
+        type: string
         required: false
       script:
         description: "Solo ops-script (obligatorio ahí): URI del script, gs://<proyecto>-ops/scripts/<nombre>.py"
@@ -121,6 +130,7 @@ jobs:
       FORCE: ${{ inputs.force }}
       SERIES_START: ${{ inputs.series_start }}
       FAMILY: ${{ inputs.family }}
+      COST: ${{ inputs.cost }}
       SCRIPT: ${{ inputs.script }}
       SCRIPT_ARGS: ${{ inputs.args }}
       GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
@@ -142,6 +152,21 @@ jobs:
           # del input y no cuenta.
           if [[ -n "$FAMILY" && "$FAMILY" != summaries && "$JOB" != l3-backfill && "$JOB" != l3-monthly && "$JOB" != l3-backfill-spectrum ]]; then
             echo "::error::family solo aplica a l3-backfill, l3-monthly y l3-backfill-spectrum, no a $JOB"
+            exit 1
+          fi
+          # El costo (ITSC-444) es de la familia breakeven: la CLI lo exige con ella y lo rechaza con
+          # las demás, y l3-backfill-spectrum (32 GiB, solo F) no corre breakeven. El formato del
+          # valor lo valida run-job-args.sh en el paso siguiente.
+          if [[ "$FAMILY" == breakeven && -z "$COST" ]]; then
+            echo "::error::la familia breakeven exige cost (por ejemplo 0.00200200)"
+            exit 1
+          fi
+          if [[ -n "$COST" && "$FAMILY" != breakeven ]]; then
+            echo "::error::cost solo aplica a la familia breakeven, no a ${FAMILY:-summaries}"
+            exit 1
+          fi
+          if [[ "$FAMILY" == breakeven && "$JOB" != l3-backfill && "$JOB" != l3-monthly ]]; then
+            echo "::error::breakeven corre en l3-backfill o l3-monthly, no en $JOB"
             exit 1
           fi
           # l3-monthly resume un mes y no reprocesa: su CLI sale con 2 con --force.
@@ -193,7 +218,7 @@ jobs:
           # mes cerrado de L1; to = from = un solo mes.
           # Para ops-script devuelve --script y --script-args con el separador
           # ;; de gcloud, porque el texto libre puede llevar comas.
-          args="$(.github/scripts/run-job-args.sh "$JOB" "$FROM" "$TO" "$FORCE" "$SERIES_START" "$SCRIPT" "$SCRIPT_ARGS" "$FAMILY")"
+          args="$(.github/scripts/run-job-args.sh "$JOB" "$FROM" "$TO" "$FORCE" "$SERIES_START" "$SCRIPT" "$SCRIPT_ARGS" "$FAMILY" "$COST")"
           # --args reemplaza los argumentos del contenedor, no el ENTRYPOINT.
           # Con --format, gcloud imprime el nombre de la ejecución al terminar.
           inicio="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
