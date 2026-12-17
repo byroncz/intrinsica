@@ -117,6 +117,7 @@ fn spectrum_engine(threads: usize, rows: &[usize], budget_ticks: u64) -> Engine<
         family: Family::Spectrum,
         silence_us: 0,
         budget_ticks,
+        cost: 0,
     })
     .expect("configuración válida")
 }

@@ -15,6 +15,7 @@
 //! Sin libpython: los bindings viven en `dc_pyo3`.
 
 pub mod arith;
+pub mod breakeven;
 pub mod close;
 pub mod engine;
 pub mod fit;
@@ -26,6 +27,7 @@ pub mod phase;
 pub mod spectrum;
 
 pub use arith::{divide_half_even, Wide};
+pub use breakeven::{close_breakeven, BreakevenAcc, Hit, Level, COST_SCALE};
 pub use close::{close_event, EventError, EventErrorKind, PhaseName};
 pub use engine::{
     locate_events, BoundaryError, BoundaryKind, Config, ConfirmTimeError, Engine, EngineError,
@@ -36,9 +38,9 @@ pub use input::{
     Boundaries, EventBatch, EventIn, InputError, KeyColumns, Region, RowGroupInput, TickColumns,
 };
 pub use layout::{
-    col, fit_col, path_col, spectrum_col, ColumnSpec, Family, FitRow, PathRow, Row, SpectrumRow,
-    COLUMNS, FIT_COLUMNS, FIT_WIDTH, LIMIT, PATH_COLUMNS, PATH_WIDTH, SPECTRUM_COLUMNS,
-    SPECTRUM_WIDTH, WIDTH,
+    breakeven_col, col, fit_col, path_col, spectrum_col, BreakevenRow, ColumnSpec, Family, FitRow,
+    PathRow, Row, SpectrumRow, BREAKEVEN_COLUMNS, BREAKEVEN_WIDTH, COLUMNS, FIT_COLUMNS, FIT_WIDTH,
+    LIMIT, PATH_COLUMNS, PATH_WIDTH, SPECTRUM_COLUMNS, SPECTRUM_WIDTH, WIDTH,
 };
 pub use output::{ColumnMask, OverBudget, SealedRowGroup};
 pub use path::{close_path, PathAcc, PhasePath};

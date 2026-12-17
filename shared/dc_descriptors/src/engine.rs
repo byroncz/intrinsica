@@ -33,12 +33,15 @@
 //! eventos como mucho), el de una casilla (una vez por tramo de filas), los de la cola y,
 //! una vez por ítem, los de las fronteras y la marca de cerrados de su θ.
 
+use crate::breakeven::{
+    accumulate as accumulate_breakeven, close_breakeven, BreakevenAcc, Level, COST_SCALE,
+};
 use crate::close::{close_event, EventError, EventErrorKind};
 use crate::fit::{accumulate as accumulate_fit, close_fit, FitAcc, Frame};
 use crate::input::{
     Boundaries, EventBatch, EventIn, InputError, KeyColumns, RowGroupInput, TickColumns,
 };
-use crate::layout::{col, Family, FitRow, PathRow, Row, SpectrumRow};
+use crate::layout::{col, BreakevenRow, Family, FitRow, PathRow, Row, SpectrumRow};
 use crate::output::{Delivery, OutRow, OutTable, OutputError, OverBudget, SealedRowGroup};
 use crate::path::{accumulate, close_path, PathAcc, Reach};
 use crate::phase::{aggregate, EventAcc, TickError};
@@ -70,6 +73,9 @@ pub struct Config {
     /// El presupuesto de la familia F: un evento con `extreme − reference` de L2 mayor que esto
     /// no guarda retornos y su fila queda nula. S, T y A no lo usan.
     pub budget_ticks: u64,
+    /// El costo de la familia L2e (`breakeven`) como fracción del precio de confirmación, entero en
+    /// escala 10⁸ (`0,002` es `200_000`). Debe cumplir `0 < cost < 10⁸`. Las demás no lo usan.
+    pub cost: i64,
 }
 
 /// Por qué el motor falló.
@@ -269,6 +275,12 @@ impl Join for EventAcc {
 }
 
 impl Join for FitAcc {
+    fn join(&mut self, other: &Self) {
+        self.merge(other);
+    }
+}
+
+impl Join for BreakevenAcc {
     fn join(&mut self, other: &Self) {
         self.merge(other);
     }
@@ -595,12 +607,15 @@ struct Shared<B> {
     partials: Vec<Mutex<HashMap<u64, Partial<EventAcc>>>>,
     /// Lo mismo para la familia A: los momentos de cada evento abierto.
     fit_partials: Vec<Mutex<HashMap<u64, Partial<FitAcc>>>>,
+    /// Lo mismo para la familia L2e: el primer cruce de cada evento abierto.
+    breakeven_partials: Vec<Mutex<HashMap<u64, Partial<BreakevenAcc>>>>,
     /// Lo mismo para la familia T: las corridas de tramos de cada evento abierto.
     runs: Vec<Mutex<HashMap<u64, Runs<PathAcc>>>>,
     /// Lo mismo para la familia F: las corridas de tramos con sus retornos.
     spectrum_runs: Vec<Mutex<HashMap<u64, Runs<SpectrumAcc>>>>,
     family: Family,
     silence_us: i64,
+    cost: i64,
     budget_ticks: u64,
     /// Retornos guardados ahora en los búferes de la familia F (4 B cada uno): los de los
     /// tramos que un ítem acaba de armar y los de los eventos abiertos en el almacén.
@@ -634,6 +649,12 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
                 config.row_groups.len()
             )));
         }
+        if config.family == Family::Breakeven && !(0 < config.cost && config.cost < COST_SCALE) {
+            return Err(EngineError::Input(format!(
+                "cost vale {} (escala 10⁸) y debe cumplir 0 < cost < {COST_SCALE}",
+                config.cost
+            )));
+        }
         let out = OutTable::new(&config.row_groups);
         let active = (0..thetas).filter(|&t| out.rows(t) > 0).collect();
         let shared = Arc::new(Shared {
@@ -657,11 +678,13 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
             }),
             partials: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             fit_partials: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
+            breakeven_partials: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             runs: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             spectrum_runs: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             family: config.family,
             silence_us: config.silence_us,
             budget_ticks: config.budget_ticks,
+            cost: config.cost,
             buffered: AtomicU64::new(0),
             over_budget: Mutex::new(BTreeMap::new()),
             stats: (0..thetas).map(|_| Mutex::default()).collect(),
@@ -876,6 +899,7 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
             if missing > 0
                 || !lock(&self.shared.partials[theta]).is_empty()
                 || !lock(&self.shared.fit_partials[theta]).is_empty()
+                || !lock(&self.shared.breakeven_partials[theta]).is_empty()
                 || !lock(&self.shared.runs[theta]).is_empty()
                 || !lock(&self.shared.spectrum_runs[theta]).is_empty()
             {
@@ -1051,6 +1075,14 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
                 |ticks, event, positions| self.aggregate_fit(ticks, event, positions),
                 close_fit,
                 |row: &FitRow| row.ticks,
+            ),
+            Family::Breakeven => self.process_merged(
+                job,
+                theta,
+                &self.breakeven_partials[theta],
+                |ticks, event, positions| self.aggregate_breakeven(ticks, event, positions),
+                |acc: &BreakevenAcc, event: &EventIn| close_breakeven(acc, event, self.cost),
+                |row: &BreakevenRow| row.ticks,
             ),
         }
     }
@@ -1484,6 +1516,20 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
         })
     }
 
+    /// Solo el overshoot `[C, E]` entra: la regla del cruce mira los candidatos
+    /// `confirm < id ≤ extreme`. Un evento sin nivel (dirección o `confirm_price` inválidos) no
+    /// recorre nada: el cierre lo rechaza con el error de L2.
+    fn aggregate_breakeven(
+        &self,
+        ticks: &TickColumns<B>,
+        event: &EventIn,
+        positions: &[usize; 3],
+    ) -> Result<BreakevenAcc, TickError> {
+        let [_, c, e] = *positions;
+        let level = Level::of(event, self.cost);
+        accumulate_breakeven(ticks, (c, e), level.as_ref())
+    }
+
     fn aggregate_fit(
         &self,
         ticks: &TickColumns<B>,
@@ -1573,6 +1619,14 @@ mod tests {
     /// Lo que pesa fijo un evento abierto de la familia F en el almacén de un θ (ADR-L3-19): el
     /// tramo (`SpectrumRun`), sin los retornos, que cuestan 4 B cada uno aparte. Las cifras que
     /// el TRD y el README citan se miden aquí.
+    /// El estado de un evento abierto de L2e no crece con sus ticks: tres opciones de enteros y
+    /// una cuenta, más el envoltorio del almacén.
+    #[test]
+    fn an_open_event_of_l2e_weighs_a_fixed_amount() {
+        assert_eq!(size_of::<crate::breakeven::BreakevenAcc>(), 64);
+        assert_eq!(size_of::<Partial<BreakevenAcc>>(), 104);
+    }
+
     #[test]
     fn the_fixed_weight_of_an_open_event_of_f_is_the_run_without_its_returns() {
         assert_eq!(size_of::<crate::spectrum::PhaseReturns>(), 48);

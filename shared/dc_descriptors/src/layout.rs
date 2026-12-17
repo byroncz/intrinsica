@@ -79,7 +79,8 @@ pub const COLUMNS: [ColumnSpec; WIDTH] = [
 ];
 
 /// Qué familia calcula el motor: la de resumen (`summaries.parquet`, S), la de trayectoria
-/// (`path.parquet`, T), la de forma (`fit.parquet`, A) o la de frecuencia (`spectrum.parquet`, F).
+/// (`path.parquet`, T), la de forma (`fit.parquet`, A), la de frecuencia (`spectrum.parquet`, F)
+/// o la del punto de equilibrio (`breakeven.parquet`, L2e).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Family {
     #[default]
@@ -87,6 +88,7 @@ pub enum Family {
     Path,
     Fit,
     Spectrum,
+    Breakeven,
 }
 
 impl Family {
@@ -97,6 +99,7 @@ impl Family {
             Self::Path => &PATH_COLUMNS,
             Self::Fit => &FIT_COLUMNS,
             Self::Spectrum => &SPECTRUM_COLUMNS,
+            Self::Breakeven => &BREAKEVEN_COLUMNS,
         }
     }
 }
@@ -195,6 +198,29 @@ pub mod spectrum_col {
     pub const OS_ENERGY_LOC: usize = 30;
 }
 
+/// Columnas de datos por fila de `breakeven.parquet` (sin `theta`): la clave, `be_reached` y las
+/// tres del cruce.
+pub const BREAKEVEN_WIDTH: usize = 5;
+
+/// `be_reached` viaja como un `int64` de 0 o 1 (el motor no empaqueta bits; la capa de Python lo
+/// convierte al booleano de Arrow al armar el batch). `be_price` es un `decimal128` sin escalar.
+pub const BREAKEVEN_COLUMNS: [ColumnSpec; BREAKEVEN_WIDTH] = [
+    int("confirm_agg_trade_id"),
+    int("be_reached"),
+    nullable(dec("be_price")),
+    nullable(int("be_time")),
+    nullable(int("be_agg_trade_id")),
+];
+
+/// Posición de cada columna de `breakeven.parquet` en la fila.
+pub mod breakeven_col {
+    pub const CONFIRM_AGG_TRADE_ID: usize = 0;
+    pub const BE_REACHED: usize = 1;
+    pub const BE_PRICE: usize = 2;
+    pub const BE_TIME: usize = 3;
+    pub const BE_AGG_TRADE_ID: usize = 4;
+}
+
 /// Posición de cada columna de `fit.parquet` en la fila.
 pub mod fit_col {
     pub const CONFIRM_AGG_TRADE_ID: usize = 0;
@@ -247,6 +273,16 @@ pub struct SpectrumRow {
     pub valid: u32,
     pub ticks: u64,
     pub over_budget: Option<u64>,
+}
+
+/// La fila de un evento de `breakeven.parquet`, con el mismo significado de sus campos que
+/// [`PathRow`]. `cells[BE_PRICE]` es el decimal sin escalar (`put` lo extiende a 128 bits) y
+/// `ticks` son los ticks del overshoot que se recorrieron.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakevenRow {
+    pub cells: [i64; BREAKEVEN_WIDTH],
+    pub valid: u16,
+    pub ticks: u64,
 }
 
 /// La fila de un evento de `fit.parquet`, con el mismo significado de sus campos que

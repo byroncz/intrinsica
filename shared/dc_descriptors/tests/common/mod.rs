@@ -649,6 +649,7 @@ pub fn engine_of(
         family,
         silence_us: 2_000,
         budget_ticks: 0,
+        cost: 200_000,
     })
     .expect("configuración válida")
 }
