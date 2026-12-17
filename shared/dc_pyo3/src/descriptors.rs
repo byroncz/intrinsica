@@ -175,10 +175,12 @@ type PyStats = (u64, u64, u64, Option<i64>, Option<i64>);
 /// columnas de datos de salida como `(nombre, bytes por valor, nulable)`, que el motor
 /// comprueba contra las de su familia; `row_groups[t]` son las filas de cada row group de
 /// salida del θ `t` (el esqueleto de L2 o, en `path` y `fit`, el de `summaries.parquet`);
-/// `family` es `"summaries"` (por defecto), `"path"`, `"fit"` o `"spectrum"`, `silence_us` el
+/// `family` es `"summaries"` (por defecto), `"path"`, `"fit"`, `"spectrum"` o `"breakeven"`, `silence_us` el
 /// umbral de silencio de `path` en µs (las demás no lo usan) y `budget_ticks` el presupuesto de
 /// `spectrum`: un evento con `extreme_agg_trade_id − reference_agg_trade_id` mayor no guarda
-/// retornos y su fila queda nula (las demás no lo usan).
+/// retornos y su fila queda nula (las demás no lo usan). `cost` es el costo de `breakeven` como entero
+/// en escala 10⁸ (`0,002` es `200_000`): el motor rechaza un valor fuera de `0 < cost < 10⁸` (las demás
+/// no lo usan).
 #[pyclass(module = "dc_pyo3")]
 pub struct Engine {
     inner: Option<CoreEngine<Pinned>>,
@@ -188,7 +190,8 @@ pub struct Engine {
 #[pymethods]
 impl Engine {
     #[new]
-    #[pyo3(signature = (thetas, schema, row_groups, threads=None, family="summaries", silence_us=0, budget_ticks=DEFAULT_BUDGET_TICKS))]
+    #[pyo3(signature = (thetas, schema, row_groups, threads=None, family="summaries", silence_us=0, budget_ticks=DEFAULT_BUDGET_TICKS, cost=0))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         thetas: Vec<i64>,
         schema: Vec<(String, usize, bool)>,
@@ -197,15 +200,17 @@ impl Engine {
         family: &str,
         silence_us: i64,
         budget_ticks: u64,
+        cost: i64,
     ) -> PyResult<Self> {
         let family = match family {
             "summaries" => Family::Summaries,
             "path" => Family::Path,
             "fit" => Family::Fit,
             "spectrum" => Family::Spectrum,
+            "breakeven" => Family::Breakeven,
             other => {
                 return Err(PyValueError::new_err(format!(
-                    "la familia {other:?} no existe: summaries, path, fit o spectrum"
+                    "la familia {other:?} no existe: summaries, path, fit, spectrum o breakeven"
                 )))
             }
         };
@@ -233,6 +238,7 @@ impl Engine {
             family,
             silence_us,
             budget_ticks,
+            cost,
         })
         .map_err(to_py_error)?;
         Ok(Self {

@@ -1,11 +1,13 @@
 """Esquema de `summaries.parquet` (TRD-L3 §7.2), de `path.parquet` (TRD-L3 §7.2.1), de
-`fit.parquet` (TRD-L3 §7.2.2) y de `spectrum.parquet` (TRD-L3 §7.2.3), y su codificación en Arrow.
+`fit.parquet` (TRD-L3 §7.2.2), de `spectrum.parquet` (TRD-L3 §7.2.3) y de `breakeven.parquet`
+(TRD-L3 §7.2.4), y su codificación en Arrow.
 
 Las filas se arman en un buffer de NumPy por columna, con los decimales en su escala
 (10⁻⁸): el valor de 64 bits es la palabra baja del decimal de 128 bits. Al llenar un row
 group, Arrow envuelve esos buffers sin copiarlos y sin objetos de Python por valor.
 """
 
+from decimal import Decimal
 from types import MappingProxyType
 
 import numpy as np
@@ -31,6 +33,13 @@ SPECTRUM_N_MIN = 16
 SPECTRUM_BANDS = 7
 SPECTRUM_WINDOW = "hann"
 SPECTRUM_BUDGET_TICKS = 130_000_000
+# La familia L2e (punto de equilibrio, ITSC-440): su archivo, su versión de estado y `cost`, el único
+# parámetro de la corrida, que va en los metadatos del archivo como texto de 8 decimales
+# (`"0.00200000"`). El motor recibe `cost` como entero en escala 10⁸ y rechaza lo que no cumpla
+# `0 < cost < 1`.
+BREAKEVEN_FAMILY = "breakeven"
+BREAKEVEN_STATE_VERSION = "1.0.0"
+COST_SCALE = 10**8
 
 DECIMAL = pa.decimal128(18, 8)
 THETA = pa.decimal128(9, 8)
@@ -135,6 +144,55 @@ SPECTRUM_SCHEMA = pa.schema(
         ),
     ]
 )
+# Las 4 columnas de `breakeven.parquet` tras las claves (TRD-L3 §7.2.4). `be_reached` es booleano de
+# Arrow; el motor lo entrega como `int64` de 0 o 1 y `native.to_batch` lo empaqueta. Las tres `be_*`
+# nulables son nulas si y solo si `be_reached` es falso.
+_BREAKEVEN_COLUMNS = (
+    ("be_reached", pa.bool_(), False),
+    ("be_price", DECIMAL, True),
+    ("be_time", pa.int64(), True),
+    ("be_agg_trade_id", pa.int64(), True),
+)
+BREAKEVEN_SCHEMA = pa.schema(
+    [
+        pa.field("theta", THETA, nullable=False),
+        pa.field("confirm_agg_trade_id", pa.int64(), nullable=False),
+        *(
+            pa.field(name, kind, nullable=null)
+            for name, kind, null in _BREAKEVEN_COLUMNS
+        ),
+    ]
+)
+
+
+def cost_scaled(cost: Decimal | str) -> int:
+    """`cost` (fracción del precio de confirmación) como entero en escala 10⁸ para el motor.
+
+    Falla con `ValueError` si no es un decimal ("0,002", "abc"), no es exacto a 8 decimales o no
+    cumple `0 < cost < 1`: el motor rechaza lo mismo, pero aquí el error nombra el valor que
+    escribió el operador.
+    """
+    try:
+        value = Decimal(cost)
+        scaled = value.scaleb(8)
+        exact = scaled == scaled.to_integral_value()
+    except (
+        ArithmeticError
+    ) as error:  # `decimal.InvalidOperation`: "0,002", "abc", "snan"
+        raise ValueError(f"cost {cost!r} no es un número decimal") from error
+    if not exact:
+        raise ValueError(f"cost {cost} no es exacto a 8 decimales")
+    if not 0 < value < 1:
+        raise ValueError(f"cost {cost} debe cumplir 0 < cost < 1")
+    return int(scaled)
+
+
+def cost_text(cost: Decimal | str) -> str:
+    """`cost` como texto de 8 decimales, el de los metadatos del archivo (`"0.00200000"`)."""
+    whole, fraction = divmod(cost_scaled(cost), COST_SCALE)
+    return f"{whole}.{fraction:08d}"
+
+
 WIDTH = len(_COLUMNS)
 COLUMN = MappingProxyType({name: i for i, (name, _, _) in enumerate(_COLUMNS)})
 # Los `os_*` nulables son nulos juntos: cuando el overshoot es vacío (`os_ticks` = 0).

@@ -117,6 +117,7 @@ fn fit_engine(threads: usize, rows: &[usize]) -> Engine<Shared> {
         family: Family::Fit,
         silence_us: 0,
         budget_ticks: 0,
+        cost: 0,
     })
     .expect("configuración válida")
 }

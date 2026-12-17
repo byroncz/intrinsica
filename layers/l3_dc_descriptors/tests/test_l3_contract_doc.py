@@ -4,6 +4,8 @@ from pathlib import Path
 import pyarrow as pa
 from l3_dc_descriptors import SUMMARIES_SCHEMA
 from l3_dc_descriptors.schema import (
+    BREAKEVEN_SCHEMA,
+    BREAKEVEN_STATE_VERSION,
     FIT_SCHEMA,
     FIT_STATE_VERSION,
     PATH_SCHEMA,
@@ -15,6 +17,7 @@ from l3_dc_descriptors.schema import (
     SPECTRUM_SCHEMA,
     SPECTRUM_STATE_VERSION,
     SPECTRUM_WINDOW,
+    cost_text,
 )
 
 DOC = Path(__file__).parents[3] / "docs" / "data-contracts.md"
@@ -149,3 +152,22 @@ def test_spectrum_doc_cites_the_bytes_of_the_code():
         f"F cobra {EVENT_BYTES[SPECTRUM_FAMILY]} B por evento más "
         f"{SPECTRUM_RETURN_BYTES} B por cada retorno"
     ) in text
+
+
+def test_breakeven_doc_matches_schema():
+    table = _table("Esquema de `breakeven.parquet`")
+    assert _doc_rows(table) == _schema_rows(BREAKEVEN_SCHEMA)
+
+
+def test_breakeven_doc_metadata_matches_the_code():
+    metadata = _table("Metadatos y lectura de `breakeven.parquet`")
+    assert f'`state_version = "{BREAKEVEN_STATE_VERSION}"`' in metadata
+    assert f'`cost = "{cost_text("0.002")}"`' in metadata
+    assert (BREAKEVEN_STATE_VERSION, cost_text("0.002")) == ("1.0.0", "0.00200000")
+
+
+def test_breakeven_doc_states_the_null_rule_and_the_cross_rule():
+    table = _table("Esquema de `breakeven.parquet`")
+    assert "si y solo si" in table
+    assert "id **más alto del grupo**" in table
+    assert "Nunca hay un valor centinela" in table

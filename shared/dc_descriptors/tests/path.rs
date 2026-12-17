@@ -84,6 +84,7 @@ fn path_engine(threads: usize, rows: &[usize], silence_us: i64) -> Engine<Shared
         family: Family::Path,
         silence_us,
         budget_ticks: 0,
+        cost: 0,
     })
     .expect("configuración válida")
 }

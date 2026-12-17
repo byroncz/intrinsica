@@ -153,6 +153,17 @@ impl Ev {
 /// construcción: el tick `C` es el extremo de su confirmación, y el extremo del
 /// overshoot sale de los datos.
 pub fn events(rng: &mut Rng, s: &mut Series, stop_percent: u64, overshoot_percent: u64) -> Vec<Ev> {
+    events_with(rng, s, stop_percent, overshoot_percent, 6)
+}
+
+/// Como `events`, con overshoots de 1 a `overshoot_max` ticks.
+pub fn events_with(
+    rng: &mut Rng,
+    s: &mut Series,
+    stop_percent: u64,
+    overshoot_percent: u64,
+    overshoot_max: u64,
+) -> Vec<Ev> {
     let n = s.len();
     let mut out = Vec::new();
     let mut pos = 1 + rng.below(4) as usize;
@@ -180,7 +191,7 @@ pub fn events(rng: &mut Rng, s: &mut Series, stop_percent: u64, overshoot_percen
             -1
         };
         let overshoot = if rng.percent(overshoot_percent) {
-            (1 + rng.below(6) as usize).min(n - c)
+            (1 + rng.below(overshoot_max) as usize).min(n - c)
         } else {
             0
         };
@@ -649,6 +660,7 @@ pub fn engine_of(
         family,
         silence_us: 2_000,
         budget_ticks: 0,
+        cost: 200_000,
     })
     .expect("configuración válida")
 }

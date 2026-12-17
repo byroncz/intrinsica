@@ -274,13 +274,15 @@ events = pq.read_table(
 Contrato hacia L4: el resumen por fase de cada evento de L2 (`summaries.parquet`) y,
 sobre el mismo esqueleto, la trayectoria de cada fase (`path.parquet`), su forma
 (`fit.parquet`) y la energía por banda de sus retornos (`spectrum.parquet`), una fila por evento y θ
-en cada archivo, en la misma partición que su fila de L2. Fuente de diseño:
+en cada archivo, en la misma partición que su fila de L2. Aparte de esas cuatro, una tabla del punto de
+equilibrio de cada evento para un costo dado (`breakeven.parquet`, L2e, ITSC-440) que se une con L2. Fuente de diseño:
 [TRD-L3 §7.2](TRD/l3.md#72-salida--summariesparquet-contrato-hacia-l4),
 [§7.2.1](TRD/l3.md#721-salida--pathparquet-familia-t),
 [§7.2.2](TRD/l3.md#722-salida--fitparquet-familia-a),
-[§7.2.3](TRD/l3.md#723-salida--spectrumparquet-familia-f) y
+[§7.2.3](TRD/l3.md#723-salida--spectrumparquet-familia-f),
+[§7.2.4](TRD/l3.md#724-salida--breakevenparquet-familia-l2e) y
 [§7.3](TRD/l3.md#73-directorio-de-la-capa-y-esqueleto-común). Fuente en código:
-`SUMMARIES_SCHEMA`, `PATH_SCHEMA`, `FIT_SCHEMA` y `SPECTRUM_SCHEMA` en
+`SUMMARIES_SCHEMA`, `PATH_SCHEMA`, `FIT_SCHEMA`, `SPECTRUM_SCHEMA` y `BREAKEVEN_SCHEMA` en
 [`layers/l3_dc_descriptors/src/l3_dc_descriptors/schema.py`](../layers/l3_dc_descriptors/src/l3_dc_descriptors/schema.py).
 Una prueba (`layers/l3_dc_descriptors/tests/test_l3_contract_doc.py`) rompe el CI
 si las tablas se desvían del código.
@@ -720,6 +722,95 @@ wide = con.execute(
     f"SELECT * FROM read_parquet('{partition}/summaries.parquet') AS s "
     f"JOIN read_parquet('{partition}/spectrum.parquet') AS f "
     "USING (theta, confirm_agg_trade_id)"
+).to_arrow_table()
+```
+
+### Esquema de `breakeven.parquet`
+
+Familia L2e ([TRD-L3 §7.2.4](TRD/l3.md#724-salida--breakevenparquet-familia-l2e), ADR-L3-20): para cada
+evento, el **punto de equilibrio**, es decir, el primer tick del overshoot que cubre el costo de
+operar. No es una propiedad del evento sino de un `cost` (una comisión, externa a L2 y a L3), así que
+no entra en `events.parquet` ni en `summaries.parquet`: vive en una tabla aparte que se une con L2 por
+`(theta, confirm_agg_trade_id)`. Una fila por evento, en el mismo orden y con los mismos row groups
+que `events.parquet` de L2 del `(θ, mes)`. Los archivos de L2 y de L3 no cambian. **Estado:** el motor
+y este contrato existen (ITSC-440); la capa todavía no escribe el archivo: la CLI
+(`--family breakeven --cost`), su ruta y su frontera son la card siguiente de la Épica.
+
+| Columna | Tipo | Nulable | Descripción |
+|---|---|---|---|
+| `theta` | decimal128(9, 8) | no | Umbral DC de la partición. Clave. |
+| `confirm_agg_trade_id` | int64 | no | `agg_trade_id` del tick de confirmación del evento. Clave. |
+| `be_reached` | bool | no | Si algún tick del overshoot cumple el nivel. |
+| `be_price` | decimal128(18, 8) | sí | Precio del cruce. Nulo si `be_reached` es falso. |
+| `be_time` | int64 | sí | `transact_time` del cruce, en µs UTC. Nulo si `be_reached` es falso. |
+| `be_agg_trade_id` | int64 | sí | Último tick del instante del cruce. Nulo si `be_reached` es falso. |
+
+**Definiciones.** `cost` es una fracción del precio de confirmación (por ejemplo `0.002`); es un
+parámetro de la corrida y debe cumplir `0 < cost < 1` con 8 decimales como máximo. El **nivel** de un
+evento es `confirm_price × (1 + cost)` en un upturn (`direction = 1`) y `confirm_price × (1 − cost)` en
+un downturn. Los **candidatos** son los ticks del overshoot, `confirm_agg_trade_id < agg_trade_id ≤
+extreme_agg_trade_id`. Un candidato **cumple** si su precio es mayor o igual que el nivel (upturn) o
+menor o igual (downturn). Se compara en enteros, sin redondear: con `cost` y los precios en escala
+10⁸, `price · 10⁸ ≥ confirm_price · (10⁸ + cost · 10⁸)` y el espejo en un downturn. Un tick a `10⁻⁸`
+del nivel no cumple.
+
+**Regla del cruce** (la misma de la confirmación, ADR-L2-03):
+
+1. `be_time` es el `transact_time` del primer candidato que cumple.
+2. El **grupo** son los candidatos con ese mismo `transact_time`, cumplan o no. El grupo nunca pasa del
+   extremo: un tick del mismo instante con id mayor que `extreme_agg_trade_id` es del evento siguiente.
+3. `be_price` es, entre los del grupo que cumplen, el precio **mínimo** (upturn) o **máximo**
+   (downturn): el menos favorable, el más cercano al nivel.
+4. `be_agg_trade_id` es el id **más alto del grupo**, aunque ese tick no cumpla.
+
+Si ningún candidato cumple, `be_reached` es falso y las otras tres columnas son nulas. También con el
+overshoot vacío (`extreme_agg_trade_id = confirm_agg_trade_id`).
+
+**Regla de nulos.** Las tres columnas `be_*` nulables son nulas **si y solo si** `be_reached` es
+falso. Nunca hay un valor centinela, `NaN` ni infinitos.
+
+**Invariantes.** `be_reached` es verdadero exactamente cuando `extreme_price` cumple el nivel. Si
+llegó: `confirm_agg_trade_id < be_agg_trade_id ≤ extreme_agg_trade_id`, `confirm_time < be_time ≤
+extreme_time` y `be_price` cumple el nivel sin pasar de `extreme_price`.
+
+**Ejemplo a mano** (`cost = 0.002`, confirmación en 100 con id 10; nivel 100,2 en un upturn). Cada
+tick es `(id, tiempo, precio)`:
+
+| Ticks del overshoot | Resultado |
+|---|---|
+| (11, 2000, 100.1) (12, 3000, 100.25) (13, 4000, 100.6) | llegó; 100.25; 3000; 12 |
+| (11, 2000, 100.5) (12, 2000, 100.21) (13, 2000, 100.1) (14, 3000, 100.9) | llegó; 100.21; 2000; 13 (el 13 no cumple, pero es del grupo) |
+| (11, 2000, 100.19999999) | no llegó |
+
+Los ocho casos del criterio de aceptación de ITSC-440 están en
+`shared/dc_descriptors/tests/breakeven.rs` y en
+`layers/l3_dc_descriptors/tests/test_l3_breakeven.py` (con la referencia `beref.py`).
+
+### Metadatos y lectura de `breakeven.parquet`
+
+- **Metadatos del archivo**: `state_version = "1.0.0"` y `cost = "0.00200000"` (el costo con que
+  corrió la unidad, como **texto de 8 decimales**; los metadatos de Parquet son texto). Cambiar la regla
+  del cruce exige una `state_version` nueva. Un archivo con otro `cost` es otro archivo, no una
+  actualización del anterior. No entran en el `content_hash`.
+- **Motor**: `Config.family = breakeven` y `Config.cost`, un entero en escala 10⁸ (`0.002` es
+  `200000`); el motor rechaza un valor fuera de `0 < cost < 10⁸`. Recorre solo el overshoot de cada
+  evento con un estado de 64 B por tramo, que no crece con los ticks del evento, y une los tramos
+  de un evento que cruza row groups solo entre vecinos (corridas de row groups, como T y F), así que el
+  orden de llegada no cambia los bytes. `be_reached` sale del motor como un `int64` de
+  0 o 1 y la capa lo convierte al booleano de Arrow (`native.to_batch`).
+- **Disposición física**: la de L2 (ZSTD nivel 3, sin diccionario, ordenado por
+  `confirm_agg_trade_id`, mismos row groups que `events.parquet`). El `content_hash` lo calcula
+  `pyutils.ContentHasher`.
+- **Leer**: se une con L2 por `(theta, confirm_agg_trade_id)`; la unión es 1:1.
+
+```python
+import duckdb
+
+con = duckdb.connect()
+wide = con.execute(
+    f"SELECT e.*, b.be_reached, b.be_price, b.be_time, b.be_agg_trade_id "
+    f"FROM read_parquet('{events}') AS e "
+    f"JOIN read_parquet('{breakeven}') AS b USING (theta, confirm_agg_trade_id)"
 ).to_arrow_table()
 ```
 

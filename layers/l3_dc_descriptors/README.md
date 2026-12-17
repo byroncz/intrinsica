@@ -256,6 +256,13 @@ motor suelta un lote de fronteras al cerrarse sus eventos, y compara además las
 motor con las de `read_row_groups`, row group a row group. El diseño y por qué es nativo están en
 [TRD-L3 ADR-L3-16](../../docs/TRD/l3.md).
 
+**Familia L2e (ITSC-440, sin conectar).** El motor y `schema.py` ya traen el punto de equilibrio
+(`BREAKEVEN_SCHEMA`, `BREAKEVEN_STATE_VERSION`, `cost_scaled` y `cost_text`; `native.new_engine` acepta
+`family="breakeven"` y `cost`), y `to_batch` convierte `be_reached` (`int64` de 0 o 1 en el motor) al
+booleano de Arrow. La CLI **no** la escribe todavía: `--family breakeven --cost`, su ruta, su frontera y
+la conciliación son de la hija 2. `tests/test_l3_breakeven.py` y la referencia `tests/beref.py` prueban el
+motor por los bindings ([ADR-L3-20](../../docs/TRD/l3.md)).
+
 ## Uso en local del núcleo
 
 ```python

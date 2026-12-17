@@ -33,12 +33,15 @@
 //! eventos como mucho), el de una casilla (una vez por tramo de filas), los de la cola y,
 //! una vez por ítem, los de las fronteras y la marca de cerrados de su θ.
 
+use crate::breakeven::{
+    accumulate as accumulate_breakeven, close_breakeven, BreakevenAcc, Level, COST_SCALE,
+};
 use crate::close::{close_event, EventError, EventErrorKind};
 use crate::fit::{accumulate as accumulate_fit, close_fit, FitAcc, Frame};
 use crate::input::{
     Boundaries, EventBatch, EventIn, InputError, KeyColumns, RowGroupInput, TickColumns,
 };
-use crate::layout::{col, Family, FitRow, PathRow, Row, SpectrumRow};
+use crate::layout::{col, BreakevenRow, Family, FitRow, PathRow, Row, SpectrumRow};
 use crate::output::{Delivery, OutRow, OutTable, OutputError, OverBudget, SealedRowGroup};
 use crate::path::{accumulate, close_path, PathAcc, Reach};
 use crate::phase::{aggregate, EventAcc, TickError};
@@ -70,6 +73,9 @@ pub struct Config {
     /// El presupuesto de la familia F: un evento con `extreme − reference` de L2 mayor que esto
     /// no guarda retornos y su fila queda nula. S, T y A no lo usan.
     pub budget_ticks: u64,
+    /// El costo de la familia L2e (`breakeven`) como fracción del precio de confirmación, entero en
+    /// escala 10⁸ (`0,002` es `200_000`). Debe cumplir `0 < cost < 10⁸`. Las demás no lo usan.
+    pub cost: i64,
 }
 
 /// Por qué el motor falló.
@@ -298,6 +304,10 @@ type Run = Chained<PathAcc>;
 /// Un tramo de la familia F: sus retornos y los precios de sus bordes (idem).
 #[cfg(test)]
 type SpectrumRun = Chained<SpectrumAcc>;
+
+/// Un tramo de la familia L2e: su acumulador de 64 B y los ordinales de la corrida (idem).
+#[cfg(test)]
+type BreakevenRun = Chained<BreakevenAcc>;
 
 /// El almacén de un evento de T o F que cruza row groups (ADR-L3-17 y ADR-L3-19): corridas de
 /// tramos de ordinales consecutivos, en orden de ordinal y sin solaparse. Un tramo nuevo se une
@@ -595,12 +605,15 @@ struct Shared<B> {
     partials: Vec<Mutex<HashMap<u64, Partial<EventAcc>>>>,
     /// Lo mismo para la familia A: los momentos de cada evento abierto.
     fit_partials: Vec<Mutex<HashMap<u64, Partial<FitAcc>>>>,
+    /// Lo mismo para la familia L2e: las corridas de tramos de cada evento abierto.
+    breakeven_runs: Vec<Mutex<HashMap<u64, Runs<BreakevenAcc>>>>,
     /// Lo mismo para la familia T: las corridas de tramos de cada evento abierto.
     runs: Vec<Mutex<HashMap<u64, Runs<PathAcc>>>>,
     /// Lo mismo para la familia F: las corridas de tramos con sus retornos.
     spectrum_runs: Vec<Mutex<HashMap<u64, Runs<SpectrumAcc>>>>,
     family: Family,
     silence_us: i64,
+    cost: i64,
     budget_ticks: u64,
     /// Retornos guardados ahora en los búferes de la familia F (4 B cada uno): los de los
     /// tramos que un ítem acaba de armar y los de los eventos abiertos en el almacén.
@@ -634,6 +647,12 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
                 config.row_groups.len()
             )));
         }
+        if config.family == Family::Breakeven && !(0 < config.cost && config.cost < COST_SCALE) {
+            return Err(EngineError::Input(format!(
+                "cost vale {} (escala 10⁸) y debe cumplir 0 < cost < {COST_SCALE}",
+                config.cost
+            )));
+        }
         let out = OutTable::new(&config.row_groups);
         let active = (0..thetas).filter(|&t| out.rows(t) > 0).collect();
         let shared = Arc::new(Shared {
@@ -657,11 +676,13 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
             }),
             partials: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             fit_partials: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
+            breakeven_runs: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             runs: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             spectrum_runs: (0..thetas).map(|_| Mutex::new(HashMap::new())).collect(),
             family: config.family,
             silence_us: config.silence_us,
             budget_ticks: config.budget_ticks,
+            cost: config.cost,
             buffered: AtomicU64::new(0),
             over_budget: Mutex::new(BTreeMap::new()),
             stats: (0..thetas).map(|_| Mutex::default()).collect(),
@@ -876,6 +897,7 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Engine<B> {
             if missing > 0
                 || !lock(&self.shared.partials[theta]).is_empty()
                 || !lock(&self.shared.fit_partials[theta]).is_empty()
+                || !lock(&self.shared.breakeven_runs[theta]).is_empty()
                 || !lock(&self.shared.runs[theta]).is_empty()
                 || !lock(&self.shared.spectrum_runs[theta]).is_empty()
             {
@@ -1052,6 +1074,15 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
                 close_fit,
                 |row: &FitRow| row.ticks,
             ),
+            Family::Breakeven => self.process_runs(
+                job,
+                theta,
+                &self.breakeven_runs[theta],
+                |ticks, event, positions| self.aggregate_breakeven(ticks, event, positions),
+                |left: &mut BreakevenAcc, right: BreakevenAcc| left.append(&right),
+                |acc: &BreakevenAcc, event: &EventIn| close_breakeven(acc, event, self.cost),
+                |row: &BreakevenRow| row.ticks,
+            ),
         }
     }
 
@@ -1201,6 +1232,33 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
     /// (`Runs`) y se une solo a su vecino de ordinal; el ítem que deja una única corrida del
     /// row group de `R` al de `E` cierra el evento.
     fn process_path(&self, job: &Job<B>, theta: usize) -> Result<(), Box<Failure>> {
+        self.process_runs(
+            job,
+            theta,
+            &self.runs[theta],
+            |ticks, event, positions| self.aggregate_path(ticks, event, positions),
+            |left: &mut PathAcc, right: PathAcc| left.merge(&right, self.silence_us),
+            close_path,
+            |row: &PathRow| row.ticks,
+        )
+    }
+
+    /// El ítem de las familias que unen solo vecinos de ordinal (T y L2e): `process_path` y
+    /// `process_breakeven` lo parametrizan con su acumulador, su unión ordenada y su cierre.
+    #[allow(clippy::too_many_arguments)]
+    fn process_runs<A, R>(
+        &self,
+        job: &Job<B>,
+        theta: usize,
+        store: &Mutex<HashMap<u64, Runs<A>>>,
+        aggregate: impl Fn(&TickColumns<B>, &EventIn, &[usize; 3]) -> Result<A, TickError>,
+        join: impl Fn(&mut A, A),
+        close: impl Fn(&A, &EventIn) -> Result<R, EventErrorKind>,
+        closed_ticks_of: impl Fn(&R) -> u64,
+    ) -> Result<(), Box<Failure>>
+    where
+        R: OutRow,
+    {
         let fail = |group: u64, event: u64, error: EngineError| {
             Box::new(Failure {
                 key: (group, theta, event),
@@ -1230,13 +1288,12 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
             return Ok(());
         }
         let first = located[0].index;
-        let mut done: Vec<(u64, PathRow)> = Vec::with_capacity(located.len());
-        let mut crossing: Vec<(usize, PathAcc)> = Vec::new();
+        let mut done: Vec<(u64, R)> = Vec::with_capacity(located.len());
+        let mut crossing: Vec<(usize, A)> = Vec::new();
         let mut before_month = 0u64;
         for (k, at) in located.iter().enumerate() {
             let (index, event, positions) = (at.index, &at.event, &at.positions);
-            let acc = self
-                .aggregate_path(&job.ticks, event, positions)
+            let acc = aggregate(&job.ticks, event, positions)
                 .map_err(|e| fail(job.id, index, EngineError::Ticks(e)))?;
             if job.before_month {
                 before_month += (positions[2] - positions[0]) as u64;
@@ -1244,29 +1301,21 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
             if at.starts_before || at.ends_after {
                 crossing.push((k, acc));
             } else {
-                let row = close_path(&acc, event)
-                    .map_err(|kind| event_error(job.id, index, event, kind))?;
+                let row =
+                    close(&acc, event).map_err(|kind| event_error(job.id, index, event, kind))?;
                 done.push((index, row));
             }
         }
         if !crossing.is_empty() {
             let mut completed = Vec::new();
             {
-                let mut store = lock(&self.runs[theta]);
+                let mut store = lock(store);
                 for (k, acc) in crossing {
                     let at = &located[k];
                     let index = at.index;
                     let runs = store.entry(index).or_default();
                     let outcome = runs
-                        .add(
-                            job.id,
-                            acc,
-                            at.starts_before,
-                            at.ends_after,
-                            &|left: &mut PathAcc, right: PathAcc| {
-                                left.merge(&right, self.silence_us)
-                            },
-                        )
+                        .add(job.id, acc, at.starts_before, at.ends_after, &join)
                         .map_err(|message| {
                             fail(
                                 job.id,
@@ -1284,13 +1333,13 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
             }
             for (k, index, acc, last_group) in completed {
                 let event = &located[k].event;
-                let row = close_path(&acc, event)
+                let row = close(&acc, event)
                     .map_err(|kind| event_error(last_group, index, event, kind))?;
                 done.push((index, row));
             }
         }
         done.sort_unstable_by_key(|(index, _)| *index);
-        let closed_ticks: u64 = done.iter().map(|(_, row)| row.ticks).sum();
+        let closed_ticks: u64 = done.iter().map(|(_, row)| closed_ticks_of(row)).sum();
         let sealed = self.out.write(theta, &done).map_err(|e| match e {
             OutputError::Beyond { event, rows } => {
                 fail(job.id, event, EngineError::Skeleton { theta, event, rows })
@@ -1484,6 +1533,20 @@ impl<B: AsRef<[u8]> + Send + Sync + 'static> Shared<B> {
         })
     }
 
+    /// Solo el overshoot `[C, E]` entra: la regla del cruce mira los candidatos
+    /// `confirm < id ≤ extreme`. Un evento sin nivel (dirección o `confirm_price` inválidos) no
+    /// recorre nada: el cierre lo rechaza con el error de L2.
+    fn aggregate_breakeven(
+        &self,
+        ticks: &TickColumns<B>,
+        event: &EventIn,
+        positions: &[usize; 3],
+    ) -> Result<BreakevenAcc, TickError> {
+        let [_, c, e] = *positions;
+        let level = Level::of(event, self.cost);
+        accumulate_breakeven(ticks, (c, e), level.as_ref())
+    }
+
     fn aggregate_fit(
         &self,
         ticks: &TickColumns<B>,
@@ -1568,6 +1631,15 @@ mod tests {
         assert_eq!(size_of::<Partial<FitAcc>>(), 672);
         assert_eq!(size_of::<Partial<EventAcc>>(), 272);
         assert_eq!(size_of::<Run>(), 272);
+    }
+
+    /// El estado de un evento abierto de L2e no crece con sus ticks: tres opciones de enteros y
+    /// una cuenta (`BreakevenAcc`), más los ordinales de la corrida (`BreakevenRun`) que lo
+    /// envuelven en el almacén. Una corrida por tramo no unido: O(corridas), nunca O(ticks).
+    #[test]
+    fn an_open_event_of_l2e_weighs_a_fixed_amount() {
+        assert_eq!(size_of::<crate::breakeven::BreakevenAcc>(), 64);
+        assert_eq!(size_of::<BreakevenRun>(), 80);
     }
 
     /// Lo que pesa fijo un evento abierto de la familia F en el almacén de un θ (ADR-L3-19): el

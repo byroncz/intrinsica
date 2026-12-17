@@ -734,6 +734,7 @@ fn the_contract_of_push_and_finish() {
             family: Default::default(),
             silence_us: 0,
             budget_ticks: 0,
+            cost: 0,
         },
         Config {
             thetas: vec![1, 2],
@@ -742,6 +743,7 @@ fn the_contract_of_push_and_finish() {
             family: Default::default(),
             silence_us: 0,
             budget_ticks: 0,
+            cost: 0,
         },
     ] {
         assert!(matches!(

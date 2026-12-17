@@ -30,6 +30,8 @@ from l3_dc_descriptors.errors import (
     SkeletonMismatch,
 )
 from l3_dc_descriptors.schema import (
+    BREAKEVEN_FAMILY,
+    BREAKEVEN_SCHEMA,
     FAMILY,
     FIT_FAMILY,
     FIT_SCHEMA,
@@ -50,11 +52,13 @@ FAMILY_SCHEMAS = MappingProxyType(
         PATH_FAMILY: PATH_SCHEMA,
         FIT_FAMILY: FIT_SCHEMA,
         SPECTRUM_FAMILY: SPECTRUM_SCHEMA,
+        BREAKEVEN_FAMILY: BREAKEVEN_SCHEMA,
     }
 )
 
 
 def _engine_schema(schema: pa.Schema) -> tuple[tuple[str, int, bool], ...]:
+    # Un booleano sale del motor como `int64` de 0 o 1 (8 bytes): `to_batch` lo empaqueta.
     return tuple(
         (field.name, 16 if pa.types.is_decimal(field.type) else 8, field.nullable)
         for field in list(schema)[1:]
@@ -65,6 +69,7 @@ ENGINE_SCHEMA = _engine_schema(SUMMARIES_SCHEMA)
 PATH_ENGINE_SCHEMA = _engine_schema(PATH_SCHEMA)
 FIT_ENGINE_SCHEMA = _engine_schema(FIT_SCHEMA)
 SPECTRUM_ENGINE_SCHEMA = _engine_schema(SPECTRUM_SCHEMA)
+BREAKEVEN_ENGINE_SCHEMA = _engine_schema(BREAKEVEN_SCHEMA)
 
 _NAMES = ("referencia", "confirmación", "extremo")
 
@@ -226,11 +231,13 @@ def new_engine(
     family: str = FAMILY,
     silence_us: int = 0,
     budget_ticks: int = SPECTRUM_BUDGET_TICKS,
+    cost: int = 0,
 ) -> dc_pyo3.Engine:
     """Un motor para `thetas` (los `Decimal` de la unidad) con el esqueleto de cada uno.
 
-    `family` es `summaries`, `path`, `fit` o `spectrum`; `silence_us` es el umbral de silencio de
-    `path` y `budget_ticks` el presupuesto de ticks por evento de `spectrum`.
+    `family` es `summaries`, `path`, `fit`, `spectrum` o `breakeven`; `silence_us` es el umbral de
+    silencio de `path`, `budget_ticks` el presupuesto de ticks por evento de `spectrum` y `cost` el
+    costo de `breakeven` como entero en escala 10⁸ (`schema.cost_scaled`).
     """
     schema = _engine_schema(FAMILY_SCHEMAS[family])
     return dc_pyo3.Engine(
@@ -241,6 +248,7 @@ def new_engine(
         family,
         silence_us,
         budget_ticks,
+        cost,
     )
 
 
@@ -285,10 +293,13 @@ def to_batch(
                 if field.nullable and validity is not None
                 else None
             )
+        data = pa.py_buffer(column)
+        if pa.types.is_boolean(field.type):
+            # El motor entrega `int64` de 0 o 1; Arrow guarda un bit por valor.
+            flags = np.frombuffer(column, "<i8") != 0
+            data = pa.py_buffer(np.packbits(flags, bitorder="little"))
         arrays.append(
-            pa.Array.from_buffers(
-                field.type, rows, [mask, pa.py_buffer(column)], null_count=nulls
-            )
+            pa.Array.from_buffers(field.type, rows, [mask, data], null_count=nulls)
         )
     return position, index, pa.RecordBatch.from_arrays(arrays, schema=schema)
 

@@ -7,8 +7,9 @@
 //! llenarse la última: el motor no conserva nada de un row group sellado.
 
 use crate::layout::{
-    col, ColumnSpec, FitRow, PathRow, Row, SpectrumRow, COLUMNS, FIT_COLUMNS, FIT_WIDTH,
-    PATH_COLUMNS, PATH_WIDTH, SPECTRUM_COLUMNS, SPECTRUM_WIDTH, WIDTH,
+    col, BreakevenRow, ColumnSpec, FitRow, PathRow, Row, SpectrumRow, BREAKEVEN_COLUMNS,
+    BREAKEVEN_WIDTH, COLUMNS, FIT_COLUMNS, FIT_WIDTH, PATH_COLUMNS, PATH_WIDTH, SPECTRUM_COLUMNS,
+    SPECTRUM_WIDTH, WIDTH,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -333,6 +334,38 @@ impl OutRow for FitRow {
     ) -> SealedRowGroup {
         debug_assert_eq!(columns.len(), FIT_WIDTH);
         seal_masked(theta, index, rows, columns, valid, &FIT_COLUMNS)
+    }
+}
+
+impl OutRow for BreakevenRow {
+    const TRACKS_VALID: bool = true;
+
+    fn columns(size: usize) -> Vec<Vec<u8>> {
+        zeroed(&BREAKEVEN_COLUMNS, size)
+    }
+
+    fn put(&self, columns: &mut [Vec<u8>], r: usize, valid: &mut [u32]) {
+        for (c, spec) in BREAKEVEN_COLUMNS.iter().enumerate() {
+            if spec.wide {
+                // Extensión de signo a 128 bits: el entero sin escalar del decimal.
+                columns[c][r * 16..r * 16 + 16]
+                    .copy_from_slice(&i128::from(self.cells[c]).to_le_bytes());
+            } else {
+                columns[c][r * 8..r * 8 + 8].copy_from_slice(&self.cells[c].to_le_bytes());
+            }
+        }
+        valid[r] = u32::from(self.valid);
+    }
+
+    fn seal(
+        theta: usize,
+        index: usize,
+        rows: usize,
+        columns: Vec<Vec<u8>>,
+        valid: &[u32],
+    ) -> SealedRowGroup {
+        debug_assert_eq!(columns.len(), BREAKEVEN_WIDTH);
+        seal_masked(theta, index, rows, columns, valid, &BREAKEVEN_COLUMNS)
     }
 }
 
