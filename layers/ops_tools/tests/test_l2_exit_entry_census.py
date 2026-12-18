@@ -650,9 +650,41 @@ def test_a_range_and_a_sample_name_pick_the_files_and_the_folder(lake, capsys):
     assert out_dir(lake, "2021-03_2021-04").is_dir()
 
 
+def test_min_theta_reads_only_the_thetas_strictly_above_it(lake, capsys):
+    write_catalog(lake, ("0.00200000", "0.00209867"))
+    write_events(lake / "l2", "2021-03", hand_events(), theta="0.00200000")
+    write_events(lake / "l2", "2021-03", hand_events(), theta="0.00209867")
+    code, text = census(lake, capsys, "--min-theta", "0.002")
+    assert code == 0
+    assert last_line(text)["thetas"] == "1" and last_line(text)["archivos"] == "1"
+    assert {r["theta"] for r in table(lake, "groups", "2021-03_2021-03")} == {
+        "0.00209867"
+    }
+    assert {r["theta"] for r in table(lake, "files", "2021-03_2021-03")} == {
+        "0.00209867"
+    }
+    meta = json.loads((out_dir(lake, "2021-03_2021-03") / "meta.json").read_text())
+    assert meta["min_theta"] == "0.002"
+    assert meta["thetas"] == ["0.00209867"] and meta["thetas_read"] == ["0.00209867"]
+    assert meta["missing_files"] == []
+    census(lake, capsys, "--sample", "todos")
+    meta = json.loads((out_dir(lake, "todos") / "meta.json").read_text())
+    assert meta["min_theta"] is None
+    assert meta["thetas"] == ["0.00200000", "0.00209867"]
+
+
+def test_min_theta_above_every_theta_exits_1_and_writes_nothing(lake, capsys):
+    write_events(lake / "l2", "2021-03", hand_events())
+    code, text = census(lake, capsys, "--min-theta", "0.5")
+    assert code == 1 and "ningún θ" in text
+    assert not (lake / "analysis").exists()
+
+
 @pytest.mark.parametrize(
     "extra", [["--from", "2021/03"], ["--from", "2021-05", "--to", "2021-03"],
-              ["--sample", "../x"], ["--readers", "0"]],
+              ["--sample", "../x"], ["--readers", "0"], ["--min-theta", "1"],
+              ["--min-theta", "-0.1"], ["--min-theta", "abc"],
+              ["--min-theta", "nan"], ["--min-theta", "inf"]],
 )  # fmt: skip
 def test_bad_arguments_are_a_usage_error(lake, capsys, extra):
     with pytest.raises(SystemExit) as stop:

@@ -74,6 +74,7 @@ Args (los mismos de `l3_overshoot_census.py`, sin `--cost` ni `--fee`):
   --provider binance --market spot --asset BTCUSDT
   --from YYYY-MM --to YYYY-MM   (meses, ambos incluidos; por defecto todo el histórico de L2)
   --readers 8      (θ leídos a la vez, uno por lector)
+  --min-theta <fracción>   (solo los θ del catálogo estrictamente mayores; 0 <= valor < 1; por defecto todos)
   Sin los de ruta, con OPS_RESULTS_URI, deduce el proyecto y usa los de arriba.
 
 Cada θ es una cadena: sus meses se leen en orden, un row group a la vez, y entre row groups y entre
@@ -112,7 +113,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pyarrow as pa
@@ -813,6 +814,21 @@ class Run:
     events: int = 0
 
 
+def parse_min_theta(
+    parser: argparse.ArgumentParser, text: str | None
+) -> Decimal | None:
+    """`--min-theta` como decimal exacto (como los θ del catálogo); fuera de [0, 1) es error de uso."""
+    if text is None:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        value = None
+    if value is None or not value.is_finite() or not 0 <= value < 1:
+        parser.error(f"--min-theta {text}: se esperaba una fracción, 0 <= valor < 1")
+    return value
+
+
 def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     key = (ns.provider, ns.market, ns.asset)
     name_project = project()
@@ -834,6 +850,7 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
         parser.error(f"--from {ns.from_month} es posterior a --to {ns.to_month}")
     if ns.readers < 1:
         parser.error("--readers debe ser al menos 1")
+    min_theta = parse_min_theta(parser, ns.min_theta)
     if ns.sample is not None and not SAMPLE.match(ns.sample):
         parser.error(f"--sample {ns.sample}: solo letras, cifras, `.`, `_` y `-`")
 
@@ -846,6 +863,11 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     except InputError as exc:
         log(f"FALLO {exc}")
         return 1
+    if min_theta is not None:
+        catalog = [t for t in catalog if Decimal(t) > min_theta]
+        if not catalog:
+            log(f"FALLO ningún θ del catálogo es mayor que --min-theta {ns.min_theta}")
+            return 1
     present = listing(event_files, set(catalog))
     del event_files
     seen = sorted({month for _, month in present})
@@ -928,6 +950,7 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
         "asset": ns.asset,
         "sample": sample,
         "months": {"from": months[0], "to": months[-1]},
+        "min_theta": ns.min_theta if min_theta is not None else None,
         "thetas": catalog,
         "thetas_read": state.read_thetas,
         "vars": {str(v): VAR_NAMES[v] for v in (0, *VARS)},
@@ -973,6 +996,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from", dest="from_month", metavar="YYYY-MM")
     parser.add_argument("--to", dest="to_month", metavar="YYYY-MM")
     parser.add_argument("--readers", type=int, default=8)
+    parser.add_argument("--min-theta", dest="min_theta", metavar="FRACCIÓN")
     return run(parser, parser.parse_args(argv))
 
 

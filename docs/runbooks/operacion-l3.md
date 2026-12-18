@@ -1325,7 +1325,7 @@ locales (`uv run`).
 | `l3_complexity_probe.py` | Sonda de la familia X (ITSC-432): Hurst (DFA-1) y entropía de permutación de una ventana de cada fase contra el barajado y contra un sustituto que conserva el espectro (IAAFT), redundancia con las columnas de F, T y `c_ticks` y costo por punto; lee L1, `events`, `summaries`, `path` y `spectrum` sobre un θ y una lista de meses; da D, piso, ρ y el veredicto `sigue\|retirada` por medida | `--theta <θ> --months YYYY-MM,YYYY-MM` |
 | `l3_tick_pairs.py` | Sonda previa de la familia J (ITSC-433): sobre los pares de ticks seguidos de L1 de una lista de meses cuenta cuántos comparten hora (misma `transact_time` y mismo milisegundo), arma la tabla de transición de lado por cambio de precio y da la fracción de escalera, la reversión y la autocorrelación del cambio de precio | `--months YYYY-MM,YYYY-MM` |
 | `l3_overshoot_census.py` | Censo del recorrido del overshoot en veces umbral, `osv` (ITSC-443): lee solo `events.parquet` de L2 y cuenta, por θ, semana, mes y dirección, los eventos por tramo de `osv` y los que cubren el costo y la comisión; escribe tres tablas y una ficha en `analysis/` de viz | `--cost 0.00200200 --fee 0.00100000` |
-| `l2_exit_entry_census.py` | Censo de salir o entrar al final del overshoot según lo que se conoce en la confirmación (ITSC-445): lee solo `events.parquet` de L2, agrupa los eventos por `excess`, `c_span` y `prev_osv` y guarda, por grupo, las sumas de los resultados de salir (`ga`, `follow`, `a_k`) y de entrar (`b1`, `b2`, `b_k`); escribe dos tablas y una ficha en `analysis/` de viz | sin `args`; por tramos, `--from 2018-01 --to 2020-12` |
+| `l2_exit_entry_census.py` | Censo de salir o entrar al final del overshoot según lo que se conoce en la confirmación (ITSC-445): lee solo `events.parquet` de L2, agrupa los eventos por `excess`, `c_span` y `prev_osv` y guarda, por grupo, las sumas de los resultados de salir (`ga`, `follow`, `a_k`) y de entrar (`b1`, `b2`, `b_k`); escribe dos tablas y una ficha en `analysis/` de viz | `--min-theta 0.002`; por tramos, añade `--from 2018-01 --to 2020-12` |
 
 El apply del stack `ops` publica todos estos scripts en `scripts/`; verifica con
 `gcloud storage ls gs://<proyecto>-ops/scripts/`.
@@ -2835,10 +2835,13 @@ viz, así que no pide permisos nuevos.
 
    ```text
    script = gs://<proyecto>-ops/scripts/l2_exit_entry_census.py
-   args   =
+   args   = --min-theta 0.002
    ```
 
-   Sin `args` lee todo el histórico de L2 y deja:
+   `--min-theta 0.002` lee solo los θ del catálogo **estrictamente mayores** que 0,2 %: el análisis no usa los
+   demás y son el 99,16 % de los eventos. Sin él, la corrida completa se proyecta en 58 a 63 minutos (0,30 M
+   eventos/s medidos en 4 núcleos, contra 0,83 M/s de `l3_overshoot_census.py`), sin margen frente al tope de
+   3.600 s del job. Sin `args` lee todos los θ y todo el histórico de L2. Deja:
 
    ```text
    gs://<proyecto>-viz/analysis/l2/provider=binance/market=spot/asset=BTCUSDT/exit-entry-census/<desde>_<hasta>/
@@ -2849,7 +2852,9 @@ viz, así que no pide permisos nuevos.
 
    Los argumentos son los de `l3_overshoot_census.py`, sin `--cost` ni `--fee`: `--from` y `--to` (meses),
    `--sample`, `--readers` (θ leídos a la vez, 8 por defecto), `--analysis-root`, `--catalog`, `--events-root`,
-   `--l3-root` (se acepta y no se usa) y `--provider`, `--market`, `--asset`. **No pisa:** si el destino ya tiene
+   `--l3-root` (se acepta y no se usa) y `--provider`, `--market`, `--asset`. Más uno propio: `--min-theta
+   <fracción>` (0 ≤ valor < 1; fuera de ese rango sale con 2). `meta.json` guarda `min_theta` (nulo si no se
+   pasó) y en `thetas`, solo los θ que entraron. **No pisa:** si el destino ya tiene
    `meta.json`, sale con 2 antes de leer; elige otro `--sample`.
 
    **Cuánto tarda.** No está medido en la nube. Cada θ es una cadena que se lee en orden, un archivo tras otro,
