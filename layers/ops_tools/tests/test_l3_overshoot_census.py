@@ -649,14 +649,18 @@ def test_bins_that_do_not_add_up_to_events_minus_no_os_write_no_meta(lake, capsy
 def test_the_theta_check_catches_weekly_and_monthly_that_disagree():
     module = load()
     counts = module.Counts(events=1)
-    cell = [0] * 4 + [0.0] * 3 + [0] * module.BINS
+    cell = module.new_cell()
     cell[module.EVENTS] = 1
-    cell[7] = 1
+    cell[module.B_START] = 1
     counts.weekly[(0, 1)] = list(cell)
     counts.monthly[(0, 1)] = list(cell)
     assert module.theta_mismatch(counts) is None
-    counts.monthly[(0, 1)][module.GE_COST] = 1
-    assert "ge_cost" in module.theta_mismatch(counts)
+    # Un `ge_cost` con sus tramos n y p al día: solo falla el cruce entre weekly y monthly.
+    monthly = counts.monthly[(0, 1)]
+    monthly[module.GE_COST] = 1
+    monthly[module.N_START] = 1
+    monthly[module.P_START] = 1
+    assert "weekly y monthly no suman lo mismo en ge_cost" in module.theta_mismatch(counts)
 
 
 def test_only_the_seven_columns_are_read_one_row_group_at_a_time(

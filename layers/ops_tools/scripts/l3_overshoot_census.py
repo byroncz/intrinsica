@@ -14,6 +14,12 @@ Por evento (`osv` es el de la vista `derived`; ningún indicador nuevo):
     `abs(extreme_price − confirm_price) ≥ borde × reference_price × theta`;
   - `ge_cost` (la regla de L2e): en una subida, `extreme_price ≥ confirm_price × (1 + cost)`; en
     una bajada, `extreme_price ≤ confirm_price × (1 − cost)`. Exacto en decimal;
+  - neto tras el costo (`net`, ITSC-446), solo en los eventos con `ge_cost`, exacto en decimal: en
+    una subida `extreme_price − confirm_price × (1 + cost)`; en una bajada `confirm_price × (1 −
+    cost) − extreme_price`. `net ≥ 0` es `ge_cost`. Dos tramos, con el borde inferior incluido:
+    en veces umbral, el número de bordes `e` de `osv` con `net ≥ e × reference_price × theta`
+    (`n00` a `n24`); en fracción del precio, el número de bordes `q` con `net ≥ q × confirm_price`
+    (`p00` a `p07`), con `q` en 0,0005; 0,001; 0,002; 0,003; 0,005; 0,01; 0,02;
   - `ge_fee` (la comisión por lado): en una subida, `extreme_price × (1 − fee) ≥ confirm_price ×
     (1 + fee)`; en una bajada, `extreme_price × (1 + fee) ≤ confirm_price × (1 − fee)`. Exacto;
   - `net_osv` = `osv − cost × confirm_price / (reference_price × theta)`;
@@ -27,8 +33,9 @@ Tres tablas Parquet y una ficha, en `<analysis-root>/l3/provider=<p>/market=<m>/
 overshoot-census/<sample>/`:
   - `weekly.parquet`: una fila por (`theta`, `week`, `direction`) con `events` mayor que cero.
     `week` es la fecha del lunes; `direction` es 1 (subida) o −1 (bajada). Columnas: `events`,
-    `no_os`, `ge_cost`, `ge_fee`, `osv_sum`, `osv_sq_sum`, `net_osv_sum` y `b00` a `b24` (eventos
-    por tramo). Las sumas incluyen todos los eventos: uno sin overshoot aporta 0 a `osv_sum` y a
+    `no_os`, `ge_cost`, `ge_fee`, `osv_sum`, `osv_sq_sum`, `net_osv_sum`, `b00` a `b24` (eventos
+    por tramo de `osv`), `n00` a `n24` y `p00` a `p07` (eventos con `ge_cost` por tramo del neto).
+    Las sumas incluyen todos los eventos: uno sin overshoot aporta 0 a `osv_sum` y a
     `osv_sq_sum`, y `cost × confirm_price / (reference_price × theta)` negativo a `net_osv_sum`;
   - `monthly.parquet`: lo mismo por (`theta`, `month`, `direction`), con `month` como fecha del
     día 1;
@@ -42,8 +49,8 @@ overshoot-census/<sample>/`:
   - `meta.json`: script, versión de ops_tools, ejecución, fecha, rango de meses, θ, bordes de los
     tramos, `cost`, `fee`, filas y totales de cada tabla y archivos faltantes con su motivo. Se
     escribe de última: su presencia dice que la salida está completa.
-Las tres tablas deben sumar lo mismo por θ y los 25 tramos de cada fila, `events − no_os`; si no, el
-script no escribe la ficha y sale con 1.
+Las tres tablas deben sumar lo mismo por θ y los 25 tramos `b` de cada fila, `events − no_os`; los
+tramos `n` y los `p` de cada fila, `ge_cost`; si no, el script no escribe la ficha y sale con 1.
 
 Los 25 tramos de `osv`, con el borde inferior incluido: 0,01; 0,02; 0,03; 0,05; 0,075; 0,1; 0,15;
 0,2; 0,25; 0,3; 0,4; 0,5; 0,6; 0,75; 1; 1,25; 1,5; 2; 2,5; 3; 4; 5; 7,5; 10 umbrales (el tramo 0 es
@@ -61,6 +68,8 @@ Args:
   --provider binance --market spot --asset BTCUSDT
   --from YYYY-MM --to YYYY-MM   (meses, ambos incluidos; por defecto todo el histórico de L2)
   --readers 8      (θ-mes leídos a la vez, uno por lector)
+  --min-theta <fracción>   (solo los θ del catálogo estrictamente mayores; 0 <= valor < 1; por
+                       defecto todos)
   Sin los de ruta, con OPS_RESULTS_URI, deduce el proyecto y usa los de arriba.
 
 Faltantes: un `(θ, mes)` del rango sin `events.parquet`, o cuyo archivo no se puede leer o no
@@ -102,7 +111,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pyarrow as pa
@@ -154,10 +163,23 @@ EDGES = [
 EDGE_SCALARS = [pa.scalar(Decimal(edge), pa.decimal128(5, 3)) for edge in EDGES]
 BINS = len(EDGES) + 1
 BIN_COLUMNS = [f"b{i:02d}" for i in range(BINS)]
-# Posición de cada total en la celda de una (semana o mes, dirección): contadores y luego tramos.
+# Los bordes del neto en veces umbral son los mismos 24 de `osv`: 25 tramos `n00` a `n24`.
+NET_BIN_COLUMNS = [f"n{i:02d}" for i in range(BINS)]
+# Los 7 bordes inferiores del neto en fracción del precio de confirmación: 8 tramos `p00` a `p07`.
+PRICE_EDGES = ["0.0005", "0.001", "0.002", "0.003", "0.005", "0.01", "0.02"]
+PRICE_EDGE_SCALARS = [
+    pa.scalar(Decimal(edge), pa.decimal128(5, 4)) for edge in PRICE_EDGES
+]
+PRICE_BINS = len(PRICE_EDGES) + 1
+PRICE_BIN_COLUMNS = [f"p{i:02d}" for i in range(PRICE_BINS)]
+# Posición de cada total en la celda de una (semana o mes, dirección): contadores y luego tramos
+# (`b`, `n` y `p`, en ese orden).
 EVENTS, NO_OS, GE_COST, GE_FEE, OSV_SUM, OSV_SQ_SUM, NET_OSV_SUM = range(7)
 FLOAT_CELLS = (OSV_SUM, OSV_SQ_SUM, NET_OSV_SUM)
-CELL = 7 + BINS
+B_START = 7
+N_START = B_START + BINS
+P_START = N_START + BINS
+CELL = P_START + PRICE_BINS
 FILE = re.compile(r"/theta=(0\.\d{8})/year=(\d{4})/month=(\d{2})/events\.parquet$")
 MONTH = re.compile(r"(\d{4})-(0[1-9]|1[0-2])$")
 SAMPLE = re.compile(r"(?!\.+$)[A-Za-z0-9._-]+$")
@@ -178,7 +200,10 @@ def _table_schema(period: str) -> pa.Schema:
             ("osv_sum", pa.float64()),
             ("osv_sq_sum", pa.float64()),
             ("net_osv_sum", pa.float64()),
-            *[(name, pa.int64()) for name in BIN_COLUMNS],
+            *[
+                (name, pa.int64())
+                for name in BIN_COLUMNS + NET_BIN_COLUMNS + PRICE_BIN_COLUMNS
+            ],
         ]
     )
 
@@ -211,7 +236,7 @@ class Counts:
     """Los conteos de un archivo o de un θ.
 
     `weekly` y `monthly`: `{(día de inicio desde la época, dirección): celda}`; la celda tiene 7
-    totales (`EVENTS` … `NET_OSV_SUM`) y los 25 tramos.
+    totales (`EVENTS` … `NET_OSV_SUM`), los 25 tramos `b`, los 25 `n` y los 8 `p`.
     """
 
     events: int = 0
@@ -233,7 +258,7 @@ class Counts:
             (self.monthly, other.monthly),
         ):
             for key, values in theirs.items():
-                cell = mine.setdefault(key, [0] * 4 + [0.0] * 3 + [0] * BINS)
+                cell = mine.setdefault(key, new_cell())
                 for i, value in enumerate(values):
                     cell[i] += value
 
@@ -263,6 +288,10 @@ class Params:
         self.cost_down = decimal_scalar(1 - self.cost)
         self.fee_up = decimal_scalar(1 + self.fee)
         self.fee_down = decimal_scalar(1 - self.fee)
+
+
+def new_cell() -> list:
+    return [0] * 4 + [0.0] * 3 + [0] * (CELL - 7)
 
 
 def decimal_scalar(value: Decimal) -> pa.Scalar:
@@ -408,6 +437,45 @@ def reaches_cost(
     )
 
 
+def net_after_cost(
+    conf: pa.ChunkedArray,
+    ext: pa.ChunkedArray,
+    up: pa.ChunkedArray,
+    params: Params,
+) -> pa.ChunkedArray:
+    """El neto de cada evento tras pagar `cost`, en decimal exacto (sale `decimal128(30, 16)`).
+
+    Subida: `extreme − confirm × (1 + cost)`; bajada: `confirm × (1 − cost) − extreme`. `net ≥ 0`
+    es `ge_cost`.
+    """
+    return pc.if_else(
+        up,
+        pc.subtract(ext, pc.multiply(conf, params.cost_up)),
+        pc.subtract(pc.multiply(conf, params.cost_down), ext),
+    )
+
+
+def net_bin(net: pa.ChunkedArray, unit: pa.ChunkedArray) -> pa.ChunkedArray:
+    """El tramo del neto en veces umbral: cuántos bordes alcanza (`net ≥ borde × unit`), exacto.
+
+    `unit` = `reference_price × theta`. Los bordes son los de `osv`. Solo vale para `net ≥ 0`.
+    """
+    index = None
+    for edge in EDGE_SCALARS:
+        reached = pc.cast(pc.greater_equal(net, pc.multiply(unit, edge)), pa.int16())
+        index = reached if index is None else pc.add(index, reached)
+    return index
+
+
+def price_bin(net: pa.ChunkedArray, conf: pa.ChunkedArray) -> pa.ChunkedArray:
+    """El tramo del neto en fracción del precio: cuántos bordes alcanza (`net ≥ q × confirm`), exacto."""
+    index = None
+    for edge in PRICE_EDGE_SCALARS:
+        reached = pc.cast(pc.greater_equal(net, pc.multiply(conf, edge)), pa.int16())
+        index = reached if index is None else pc.add(index, reached)
+    return index
+
+
 def reaches_fee(
     conf: pa.ChunkedArray,
     ext: pa.ChunkedArray,
@@ -469,7 +537,7 @@ def add_cells(
         totals["net_osv_sum"].to_pylist(),
         strict=True,
     ):
-        cell = target.setdefault(row[:2], [0] * 4 + [0.0] * 3 + [0] * BINS)
+        cell = target.setdefault(row[:2], new_cell())
         cell[EVENTS] += row[2]
         cell[NO_OS] += row[3]
         cell[GE_COST] += row[4]
@@ -490,7 +558,23 @@ def add_cells(
         bins["bin_count"].to_pylist(),
         strict=True,
     ):
-        target[period_day, direction][7 + index] += count
+        target[period_day, direction][B_START + index] += count
+    # El neto solo se clasifica en los eventos que cubren el costo (`ge_cost`).
+    covered = keyed.filter(pc.equal(keyed["ge_cost"], 1))
+    if not len(covered):
+        return
+    for column, start in (("net_bin", N_START), ("price_bin", P_START)):
+        grouped = covered.group_by(["period", "direction", column]).aggregate(
+            [(column, "count")]
+        )
+        for period_day, direction, index, count in zip(
+            grouped["period"].to_pylist(),
+            grouped["direction"].to_pylist(),
+            grouped[column].to_pylist(),
+            grouped[f"{column}_count"].to_pylist(),
+            strict=True,
+        ):
+            target[period_day, direction][start + index] += count
 
 
 def count_group(events: pa.Table, params: Params) -> Counts:
@@ -531,6 +615,7 @@ def count_group(events: pa.Table, params: Params) -> Counts:
         pc.multiply(pc.cast(conf, pa.float64()), params.cost_float),
         pc.multiply(pc.cast(ref, pa.float64()), params.theta_float),
     )
+    net = net_after_cost(conf, ext, up, params)
     frame = pa.table(
         {
             "direction": direction,
@@ -541,6 +626,8 @@ def count_group(events: pa.Table, params: Params) -> Counts:
             "osv_sq": pc.multiply(osv, osv),
             "net_osv": pc.subtract(osv, cost_osv),
             "bin": osv_bin(diff, unit),
+            "net_bin": net_bin(net, unit),
+            "price_bin": price_bin(net, conf),
         }
     )
     add_cells(result.weekly, week_start(confirm), frame)
@@ -678,6 +765,8 @@ def theta_tables(
                 "net_osv_sum",
             ]
             + BIN_COLUMNS
+            + NET_BIN_COLUMNS
+            + PRICE_BIN_COLUMNS
         ):
             columns[column] = pa.array(
                 [cells[k][position] for k in keys], SCHEMAS[name].field(column).type
@@ -711,11 +800,19 @@ def theta_mismatch(counts: Counts) -> str | None:
     ):
         if sums[EVENTS] != counts.events or sums[NO_OS] != counts.no_os:
             return f"{name} no suma events y no_os de files"
-        if sum(sums[7:]) != counts.events - counts.no_os:
+        if sum(sums[B_START:N_START]) != counts.events - counts.no_os:
             return f"los tramos de {name} no suman events − no_os"
+        if sum(sums[N_START:P_START]) != sums[GE_COST]:
+            return f"los tramos n de {name} no suman ge_cost"
+        if sum(sums[P_START:]) != sums[GE_COST]:
+            return f"los tramos p de {name} no suman ge_cost"
         for key, cell in cells.items():
-            if sum(cell[7:]) != cell[EVENTS] - cell[NO_OS]:
+            if sum(cell[B_START:N_START]) != cell[EVENTS] - cell[NO_OS]:
                 return f"los tramos de {name} {key} no suman events − no_os"
+            if sum(cell[N_START:P_START]) != cell[GE_COST]:
+                return f"los tramos n de {name} {key} no suman ge_cost"
+            if sum(cell[P_START:]) != cell[GE_COST]:
+                return f"los tramos p de {name} {key} no suman ge_cost"
     if any(weekly[i] != monthly[i] for i in (GE_COST, GE_FEE)):
         return "weekly y monthly no suman lo mismo en ge_cost o ge_fee"
     if not all(
@@ -756,6 +853,8 @@ def table_totals(tables: dict[str, pa.Table]) -> dict[str, dict]:
                 )
             },
             "bins": sum(total(table, column) for column in BIN_COLUMNS),
+            "net_bins": sum(total(table, column) for column in NET_BIN_COLUMNS),
+            "price_bins": sum(total(table, column) for column in PRICE_BIN_COLUMNS),
         }
     files = tables["files"]
     totals["files"] = {
@@ -782,6 +881,8 @@ def totals_add_up(events: int, totals: dict[str, dict]) -> bool:
         and weekly["no_os"] == monthly["no_os"] == files["no_os"]
         and weekly["bins"] == monthly["bins"] == events - files["no_os"]
         and weekly["ge_cost"] == monthly["ge_cost"]
+        and weekly["net_bins"] == monthly["net_bins"] == weekly["ge_cost"]
+        and weekly["price_bins"] == monthly["price_bins"] == weekly["ge_cost"]
         and weekly["ge_fee"] == monthly["ge_fee"]
         and all(
             math.isclose(weekly[c], monthly[c], rel_tol=1e-9, abs_tol=1e-6)
@@ -840,6 +941,21 @@ def write_tables(dest: str, tables: dict[str, pa.Table]) -> None:
         log(f"tabla en {dest}/{name}.parquet")
 
 
+def parse_min_theta(
+    parser: argparse.ArgumentParser, text: str | None
+) -> Decimal | None:
+    """`--min-theta` como decimal exacto (como los θ del catálogo); fuera de [0, 1) es error de uso."""
+    if text is None:
+        return None
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        value = None
+    if value is None or not value.is_finite() or not 0 <= value < 1:
+        parser.error(f"--min-theta {text}: se esperaba una fracción, 0 <= valor < 1")
+    return value
+
+
 def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     values = {}
     for option, text in (("--cost", ns.cost), ("--fee", ns.fee)):
@@ -868,6 +984,7 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
         parser.error(f"--from {ns.from_month} es posterior a --to {ns.to_month}")
     if ns.readers < 1:
         parser.error("--readers debe ser al menos 1")
+    min_theta = parse_min_theta(parser, ns.min_theta)
     if ns.sample is not None and not SAMPLE.match(ns.sample):
         parser.error(f"--sample {ns.sample}: solo letras, cifras, `.`, `_` y `-`")
 
@@ -878,6 +995,11 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
     except InputError as exc:
         log(f"FALLO {exc}")
         return 1
+    if min_theta is not None:
+        catalog = [t for t in catalog if Decimal(t) > min_theta]
+        if not catalog:
+            log(f"FALLO ningún θ del catálogo es mayor que --min-theta {ns.min_theta}")
+            return 1
     present = listing(event_files, set(catalog))
     del event_files
     seen = sorted({month for _, month in present})
@@ -980,6 +1102,11 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
         "fee": f"{fee:.8f}",
         "osv_edges": [float(edge) for edge in EDGES],
         "osv_bins": BINS,
+        "net_edges": [float(edge) for edge in EDGES],
+        "net_bins": BINS,
+        "price_edges": [float(edge) for edge in PRICE_EDGES],
+        "price_bins": PRICE_BINS,
+        "min_theta": ns.min_theta if min_theta is not None else None,
         "files_read": files_read,
         "events": events,
         "tables": totals,
@@ -1021,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--from", dest="from_month", metavar="YYYY-MM")
     parser.add_argument("--to", dest="to_month", metavar="YYYY-MM")
     parser.add_argument("--readers", type=int, default=8)
+    parser.add_argument("--min-theta", dest="min_theta", metavar="FRACCIÓN")
     return run(parser, parser.parse_args(argv))
 
 
