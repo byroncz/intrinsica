@@ -562,9 +562,7 @@ def test_events_and_no_os_match_the_overshoot_census_and_pairs_match_the_files(
         assert ours[key]["events"] == events and ours[key]["no_os"] == no_os
         assert ours[key]["osv_sum"] == pytest.approx(osv_sum, rel=1e-9)
     pairs = sum(f["chain_pairs"] for f in table(lake, "files", "x"))
-    assert (
-        pairs == 79 + 0 + 1 - 1 + 0 or pairs == 79
-    )  # 39 + 40 pares: el de frontera cuenta
+    assert pairs == 79  # 39 + 39 pares internos + 1 de frontera
     assert sum(r["with_next"] for r in ours.values()) == pairs
 
 
