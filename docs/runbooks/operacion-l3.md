@@ -2741,9 +2741,21 @@ ninguna capa y abre cada archivo por su ruta completa, por la
    | `--from YYYY-MM`, `--to YYYY-MM` | Meses, ambos incluidos. Por defecto, del primer al último mes con `events.parquet` |
    | `--sample` | Nombre de la subcarpeta. Por defecto `<desde>_<hasta>`, los meses del rango |
    | `--readers N` | `(θ, mes)` leídos a la vez (8 por defecto) |
+   | `--min-theta <fracción>` | Solo los θ del catálogo **estrictamente mayores** (`0 ≤ valor < 1`); sin él, todos. La ficha trae `min_theta`. Con `0.002`, un θ de `0.00200000` queda fuera y uno de `0.00209867` entra |
    | `--analysis-root` | Raíz de la salida (`gs://<proyecto>-viz/analysis` por defecto; también una ruta local) |
    | `--catalog`, `--events-root` | Catálogo y raíz de L2, para correr en local. `--l3-root` se acepta por compatibilidad con `l3_duration_census.py` y no se usa |
    | `--provider`, `--market`, `--asset` | La serie (binance, spot, BTCUSDT) |
+
+   **Corrida con el neto tras el costo (ITSC-446).** La carpeta `2017-08_2026-10` de ITSC-443 ya tiene
+   ficha y el script no pisa: la corrida nueva usa otro nombre.
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l3_overshoot_census.py
+   args   = --cost 0.00200200 --fee 0.00100000 --sample 2017-08_2026-10_net --min-theta 0.002
+   ```
+
+   Las columnas que ya existían deben igualar, casilla por casilla en los θ que entran, a las de
+   `2017-08_2026-10`, en `weekly`, `monthly` y `files`.
 
    **No pisa.** Si el destino ya tiene `meta.json`, sale con 2 antes de leer: elige otro `--sample`.
 
@@ -2773,7 +2785,8 @@ ninguna capa y abre cada archivo por su ruta completa, por la
      dependa de la alternancia. Mira también `osv_mismatch`: debe ser 0.
 
    El script se niega a escribir la ficha, y sale con 1, si las tres tablas no suman lo mismo por θ o si
-   los 25 tramos de una fila no suman `events − no_os`. Descarga los cuatro archivos y compártelos con el
+   los 25 tramos `b` de una fila no suman `events − no_os`, o si los `n` o los `p` de una fila no suman
+   `ge_cost` (ITSC-446). Descarga los cuatro archivos y compártelos con el
    arquitecto.
 
 **Qué trae cada tabla.** `weekly.parquet` trae una fila por (`theta`, `week`, `direction`) con `events`
@@ -2792,6 +2805,8 @@ archivo) y `monthly` no coinciden mes a mes, aunque suman lo mismo por θ.
 | `osv_sum`, `osv_sq_sum` | Σ `osv` y Σ `osv²` de todos los eventos; uno sin overshoot aporta 0 |
 | `net_osv_sum` | Σ (`osv − cost × confirm_price / (reference_price × theta)`) de todos los eventos |
 | `b00` … `b24` | Eventos con overshoot por tramo de `osv` |
+| `n00` … `n24` | Eventos con `ge_cost` por tramo del **neto** en veces umbral (ITSC-446) |
+| `p00` … `p07` | Eventos con `ge_cost` por tramo del **neto** en fracción del precio de confirmación (ITSC-446) |
 | `osv_mismatch` (solo `files`) | Eventos con overshoot y `osv` = 0, o sin overshoot y `osv` > 0 |
 | `chain_pairs`, `same_dir_pairs` (solo `files`) | Pares de eventos seguidos del mismo θ en orden de `confirm_agg_trade_id`, y los de la misma dirección. El último evento de un mes hace par con el primero del siguiente y se cuenta en el archivo del segundo; si falta un mes entre los dos, no hay par |
 
@@ -2801,6 +2816,24 @@ incluido: `0,01; 0,02; 0,03; 0,05; 0,075; 0,1; 0,15; 0,2; 0,25; 0,3; 0,4; 0,5; 0
 con comparación exacta en decimal (`abs(extreme_price − confirm_price) ≥ borde × reference_price × theta`),
 nunca en `float`, así que un `osv` de justo 0,5 cae en el tramo 12 y uno a 10⁻⁸ por debajo, en el 11. Los
 tramos solo cuentan eventos con overshoot: en cada fila suman `events − no_os`.
+
+**El neto tras el costo (ITSC-446).** Los tramos `b` son del recorrido bruto y el costo cae en medio de
+un tramo, así que no responden cuánto queda después de pagarlo. Por evento, exacto en decimal y sin
+`float`: en una subida `net = extreme_price − confirm_price × (1 + cost)`; en una bajada
+`net = confirm_price × (1 − cost) − extreme_price`. `net ≥ 0` es lo mismo que `ge_cost`, y solo esos
+eventos se clasifican (el neto sale `decimal128(30, 16)`; con precios de hasta 126 000 no desborda). Dos tramos,
+ambos con el borde inferior incluido:
+
+- `n00` … `n24`: el número de bordes `e` de `osv` con `net ≥ e × reference_price × theta`. Los 24 bordes
+  son los de arriba (`n00` es el neto menor que 0,01 umbrales).
+- `p00` … `p07`: el número de bordes `q` con `net ≥ q × confirm_price`, con `q` en `0,0005; 0,001; 0,002;
+  0,003; 0,005; 0,01; 0,02` (de 0,05 % a 2 % del precio de confirmación). Sirve para comparar filas de
+  distinto θ en la misma moneda: demora y deslizamiento son una fracción del precio, no del umbral.
+
+En cada fila, `n00 + … + n24` y `p00 + … + p07` igualan `ge_cost`. Un evento con neto mayor o igual que
+`k` umbrales nunca supera a los de `ge_cost` ni a los de `osv ≥ k`. La ficha añade `net_edges` (los 24
+bordes), `net_bins` (25), `price_edges` (los 7) y `price_bins` (8). Sigue siendo un techo: no dice
+cuánto pierden los que no llegan (eso lo mide `l2_exit_entry_census.py`).
 
 **Cómo se leen (para el tablero).** Existencia: `(events − no_os) / events`. Calidad con `k`: eventos con
 `osv ≥ k` (la suma de los tramos desde `k`, un borde) sobre `events − no_os`; «el costo» es

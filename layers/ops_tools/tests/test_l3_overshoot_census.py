@@ -649,14 +649,20 @@ def test_bins_that_do_not_add_up_to_events_minus_no_os_write_no_meta(lake, capsy
 def test_the_theta_check_catches_weekly_and_monthly_that_disagree():
     module = load()
     counts = module.Counts(events=1)
-    cell = [0] * 4 + [0.0] * 3 + [0] * module.BINS
+    cell = module.new_cell()
     cell[module.EVENTS] = 1
-    cell[7] = 1
+    cell[module.B_START] = 1
     counts.weekly[(0, 1)] = list(cell)
     counts.monthly[(0, 1)] = list(cell)
     assert module.theta_mismatch(counts) is None
-    counts.monthly[(0, 1)][module.GE_COST] = 1
-    assert "ge_cost" in module.theta_mismatch(counts)
+    # Un `ge_cost` con sus tramos n y p al día: solo falla el cruce entre weekly y monthly.
+    monthly = counts.monthly[(0, 1)]
+    monthly[module.GE_COST] = 1
+    monthly[module.N_START] = 1
+    monthly[module.P_START] = 1
+    assert "weekly y monthly no suman lo mismo en ge_cost" in module.theta_mismatch(
+        counts
+    )
 
 
 def test_only_the_seven_columns_are_read_one_row_group_at_a_time(
@@ -735,3 +741,224 @@ def test_osv_matches_the_derived_view_on_the_dc_views_fixture():
             derived[row["theta"], row["confirm_agg_trade_id"]], rel=1e-12, abs=1e-15
         )
         assert math.isfinite(ours)
+
+
+# ITSC-446: el neto tras el costo en tramos n (veces umbral) y p (fracción del precio).
+# Con θ = 0,01 y referencia 20000, un umbral vale 200. El costo sobre 20200 es 20200 × 0,002002 =
+# 40,4404. (referencia, confirmación, extremo, dirección, ge_cost, tramo n o None, tramo p o None)
+NET_CASES = [
+    ("20000", "20200", "20200", 1, False, None, None),
+    ("20000", "20200", "20240.44039999", 1, False, None, None),
+    ("20000", "20200", "20240.4404", 1, True, 0, 0),
+    ("20000", "20200", "20242.4404", 1, True, 1, 0),
+    ("20000", "20200", "20250", 1, True, 3, 0),
+    ("20000", "20200", "20260.6404", 1, True, 6, 2),
+    ("20000", "20200", "20260.64039999", 1, True, 6, 1),
+    ("20000", "20200", "20280.8808", 1, True, 8, 3),
+    ("20000", "20200", "20290.4404", 1, True, 9, 3),
+    ("20000", "20200", "20290.44039999", 1, True, 8, 3),
+    ("20000", "19800", "19660.3604", -1, True, 12, 5),
+    ("20000", "19800", "19760.36040001", -1, False, None, None),
+]
+NET = [f"n{i:02d}" for i in range(BINS)]
+PRICE = [f"p{i:02d}" for i in range(8)]
+
+
+def run_net_cases(lake, capsys, cases, month="2021-03") -> str:
+    events = [
+        event(ref, conf, ext, direction, 100 * (i + 1), extreme_key=None)
+        if ext != conf
+        else event(ref, conf, ext, direction, 100 * (i + 1), extreme_key=100 * (i + 1))
+        for i, (ref, conf, ext, direction, *_) in enumerate(cases)
+    ]
+    write_events(lake / "l2", month, events)
+    code, _ = census(lake, capsys)
+    assert code == 0
+    return f"{month}_{month}"
+
+
+def one_hot(size, position):
+    return [int(i == position) for i in range(size)]
+
+
+@pytest.mark.parametrize(
+    "case", NET_CASES, ids=[f"neto{i + 1}" for i in range(len(NET_CASES))]
+)
+def test_each_net_case_gets_its_n_and_p_bins(lake, capsys, case):
+    _, _, _, direction, ge_cost, n_bin, p_bin = case
+    sample = run_net_cases(lake, capsys, [case])
+    for name in ("weekly", "monthly"):
+        (row,) = table(lake, name, sample)
+        assert row["direction"] == direction and row["ge_cost"] == int(ge_cost)
+        assert [row[c] for c in NET] == one_hot(BINS, n_bin)
+        assert [row[c] for c in PRICE] == one_hot(8, p_bin)
+
+
+def test_the_twelve_net_cases_together_add_up(lake, capsys):
+    sample = run_net_cases(lake, capsys, NET_CASES)
+    for name in ("weekly", "monthly"):
+        rows = table(lake, name, sample)
+        assert sum(r["events"] for r in rows) == 12
+        assert sum(r["ge_cost"] for r in rows) == 9
+        n_total = [sum(r[c] for r in rows) for c in NET]
+        p_total = [sum(r[c] for r in rows) for c in PRICE]
+        assert {i: v for i, v in enumerate(n_total) if v} == {
+            0: 1, 1: 1, 3: 1, 6: 2, 8: 2, 9: 1, 12: 1,
+        }  # fmt: skip
+        assert {i: v for i, v in enumerate(p_total) if v} == {
+            0: 3, 1: 1, 2: 1, 3: 3, 5: 1,
+        }  # fmt: skip
+        for row in rows:
+            assert sum(row[c] for c in NET) == row["ge_cost"]
+            assert sum(row[c] for c in PRICE) == row["ge_cost"]
+            # Cruce de orden: con neto ≥ k nunca hay más que con ge_cost ni que con osv ≥ k.
+            for k in range(BINS):
+                net_ge = sum(row[c] for c in NET[k:])
+                assert net_ge <= row["ge_cost"]
+                assert net_ge <= sum(row[c] for c in B[k:])
+
+
+def test_the_new_columns_come_after_b24_and_the_old_ones_do_not_move(lake, capsys):
+    sample = run_net_cases(lake, capsys, NET_CASES[:3])
+    names = pq.read_table(out_dir(lake, sample) / "weekly.parquet").schema.names
+    assert names[:10] == [
+        "theta", "week", "direction", "events", "no_os", "ge_cost", "ge_fee",
+        "osv_sum", "osv_sq_sum", "net_osv_sum",
+    ]  # fmt: skip
+    assert names[10:] == B + NET + PRICE
+    schema = pq.read_table(out_dir(lake, sample) / "weekly.parquet").schema
+    assert all(schema.field(c).type == pa.int64() for c in NET + PRICE)
+    files = pq.read_table(out_dir(lake, sample) / "files.parquet").schema.names
+    assert files == [
+        "theta", "year", "month", "events", "no_os", "osv_mismatch", "chain_pairs",
+        "same_dir_pairs",
+    ]  # fmt: skip
+
+
+def test_the_meta_has_the_net_and_price_edges(lake, capsys):
+    sample = run_net_cases(lake, capsys, NET_CASES)
+    meta = json.loads((out_dir(lake, sample) / "meta.json").read_text())
+    assert meta["net_bins"] == 25 and meta["net_edges"] == meta["osv_edges"]
+    assert len(meta["net_edges"]) == 24
+    assert meta["price_bins"] == 8
+    assert meta["price_edges"] == [0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.02]
+    assert meta["min_theta"] is None
+    for name in ("weekly", "monthly"):
+        part = meta["tables"][name]
+        assert part["net_bins"] == part["price_bins"] == part["ge_cost"] == 9
+
+
+def test_net_types_fit_decimal128_with_prices_up_to_126000():
+    module = load()
+    params = module.Params(Decimal("0.01"), Decimal(COST), Decimal(FEE))
+    price = pa.decimal128(18, 8)
+    top = Decimal("126000.00000001")
+    conf = pa.chunked_array([pa.array([top, top], price)])
+    ext = pa.chunked_array([pa.array([Decimal("126000.00000002"), Decimal(1)], price)])
+    up = pa.chunked_array([pa.array([True, False])])
+    net = module.net_after_cost(conf, ext, up, params)
+    assert net.type == pa.decimal128(30, 16)
+    ref = pa.chunked_array([pa.array([Decimal(126000), Decimal(126000)], price)])
+    unit = module.pc.multiply(ref, params.theta_scalar)
+    assert unit.type.precision + 3 <= 38  # borde (5, 3) × unit no pasa de 38 dígitos
+    # Subida: sin cubrir el costo, el neto es negativo (tramo 0 sin desborde). Bajada hasta 1: neto grande.
+    assert module.net_bin(net, unit).to_pylist() == [0, 24]
+    assert module.price_bin(net, conf).to_pylist() == [0, 7]
+
+
+def test_net_edges_are_inclusive_exactly_at_the_edge():
+    module = load()
+    params = module.Params(Decimal("0.01"), Decimal(COST), Decimal(FEE))
+    price = pa.decimal128(18, 8)
+    conf = pa.chunked_array([pa.array([Decimal(20200)] * 2, price)])
+    up = pa.chunked_array([pa.array([True, True])])
+    # neto = 2 es 0,01 umbrales justo; 0,00000001 menos queda en el tramo 0.
+    ext = pa.chunked_array(
+        [pa.array([Decimal("20242.4404"), Decimal("20242.44039999")], price)]
+    )
+    unit = module.pc.multiply(
+        pa.chunked_array([pa.array([Decimal(20000)] * 2, price)]), params.theta_scalar
+    )
+    net = module.net_after_cost(conf, ext, up, params)
+    assert module.net_bin(net, unit).to_pylist() == [1, 0]
+
+
+def test_net_bins_that_do_not_add_up_to_ge_cost_write_no_meta(
+    lake, capsys, monkeypatch
+):
+    write_events(lake / "l2", "2021-03", CASES_EVENTS())
+    module = load()
+    original = module.count_group
+
+    def lose_a_net_bin(events, params):
+        counts = original(events, params)
+        for cell in counts.weekly.values():
+            for i in range(module.N_START, module.P_START):
+                if cell[i]:
+                    cell[i] -= 1
+                    break
+        return counts
+
+    monkeypatch.setattr(module, "count_group", lose_a_net_bin)
+    code = module.main(args(lake))
+    assert code == 1
+    assert "no suman ge_cost" in capsys.readouterr().out
+    assert not (out_dir(lake, "2021-03_2021-03") / "meta.json").exists()
+
+
+def test_price_bins_that_do_not_add_up_to_ge_cost_write_no_meta(
+    lake, capsys, monkeypatch
+):
+    write_events(lake / "l2", "2021-03", CASES_EVENTS())
+    module = load()
+    original = module.count_group
+
+    def lose_a_price_bin(events, params):
+        counts = original(events, params)
+        for cell in counts.monthly.values():
+            for i in range(module.P_START, module.CELL):
+                if cell[i]:
+                    cell[i] -= 1
+                    break
+        return counts
+
+    monkeypatch.setattr(module, "count_group", lose_a_price_bin)
+    code = module.main(args(lake))
+    assert code == 1
+    assert "los tramos p de monthly" in capsys.readouterr().out
+    assert not (out_dir(lake, "2021-03_2021-03") / "meta.json").exists()
+
+
+def test_min_theta_reads_only_the_thetas_strictly_above_it(lake, capsys):
+    write_catalog(lake, ("0.00200000", "0.00209867"))
+    for theta in ("0.00200000", "0.00209867"):
+        write_events(lake / "l2", "2021-03", CASES_EVENTS(), theta=theta)
+    code, text = census(lake, capsys, "--min-theta", "0.002")
+    assert code == 0
+    assert last_line(text)["thetas"] == "1" and last_line(text)["archivos"] == "1"
+    for name in ("weekly", "monthly", "files"):
+        assert {r["theta"] for r in table(lake, name, "2021-03_2021-03")} == {
+            "0.00209867"
+        }
+    meta = json.loads((out_dir(lake, "2021-03_2021-03") / "meta.json").read_text())
+    assert meta["min_theta"] == "0.002"
+    assert meta["thetas"] == ["0.00209867"] and meta["thetas_read"] == ["0.00209867"]
+    assert meta["missing_files"] == []
+    census(lake, capsys, "--sample", "todos")
+    meta = json.loads((out_dir(lake, "todos") / "meta.json").read_text())
+    assert meta["min_theta"] is None
+    assert meta["thetas"] == ["0.00200000", "0.00209867"]
+
+
+def test_min_theta_above_every_theta_exits_1_and_writes_nothing(lake, capsys):
+    write_events(lake / "l2", "2021-03", CASES_EVENTS())
+    code, text = census(lake, capsys, "--min-theta", "0.5")
+    assert code == 1 and "ningún θ" in text
+    assert not (lake / "analysis").exists()
+
+
+@pytest.mark.parametrize("value", ["1", "-0.1", "abc", "nan", "inf"])
+def test_a_bad_min_theta_is_a_usage_error(lake, value):
+    with pytest.raises(SystemExit) as stop:
+        load().main(args(lake, "--min-theta", value))
+    assert stop.value.code == 2
