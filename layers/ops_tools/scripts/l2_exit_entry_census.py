@@ -59,8 +59,11 @@ mismo en `events` y `no_os`; y `with_next` es igual a `chain_pairs` (un evento t
 exactamente cuando hay un par).
 
 Cruces con otras sondas: `events` y `no_os` por θ, año y dirección igualan a los de
-`l3_overshoot_census.py` (su tabla mensual sumada por año); `chain_pairs` por θ iguala a `pairs` de
-`l2_window_daily.py`; `osv_sum` y `follow_sum`, salvo redondeo de coma flotante.
+`l3_overshoot_census.py` (su tabla mensual sumada por año); `osv_sum` también, salvo redondeo de coma
+flotante. Con `l2_window_daily.py` el cruce es más débil: este script no lee `reference_agg_trade_id`
+(empareja aunque la cadena de L2 se rompa), no corta el par en un mes sin eventos y, con `--to`, no lee el
+mes siguiente. Solo sin meses vacíos y sin `--to`, `chain_pairs` por θ es igual a `pairs` + `chain_breaks`
+de `l2_window_daily.py`, y `follow_sum` coincide únicamente si `chain_breaks` es 0.
 
 Args (los mismos de `l3_overshoot_census.py`, sin `--cost` ni `--fee`):
   --catalog gs://<proyecto>-manifest/l2/thetas.yaml   (el catálogo único de θ; también local)

@@ -2874,9 +2874,12 @@ viz, así que no pide permisos nuevos.
    - `faltantes` es 0, o los de `meta.json` → `missing_files` se explican (un mes sin `events.parquet`, un archivo
      ilegible con su motivo).
    - Los cruces con las sondas hermanas (los hace el arquitecto al leer): por θ, año y dirección, `events` y
-     `no_os` de `groups` (`var` 0) igualan a la tabla mensual de `l3_overshoot_census.py` sumada por año;
-     `chain_pairs` por θ de `files` iguala a `pairs` de `l2_window_daily.py`; `osv_sum` y `follow_sum` coinciden
-     con esas sondas salvo redondeo de coma flotante.
+     `no_os` de `groups` (`var` 0) igualan a la tabla mensual de `l3_overshoot_census.py` sumada por año, y
+     `osv_sum` coincide salvo redondeo de coma flotante. Con `l2_window_daily.py` el cruce es más débil, porque
+     este script no lee `reference_agg_trade_id` y empareja aunque la cadena de L2 se rompa, no corta el par en un
+     mes sin eventos y, con `--to`, no lee el mes siguiente: solo sin meses vacíos y sin `--to`, `chain_pairs` por
+     θ de `files` es igual a `pairs` + `chain_breaks` de `l2_window_daily.py`, y `follow_sum` coincide (salvo
+     redondeo) únicamente si `chain_breaks` es 0.
 
    El script se niega a escribir la ficha, y sale con 1, si por θ y por (año, dirección) los tramos de una
    variable no suman el total (`var` 0) en `events`, `no_os` y `with_next`; si `groups` y `files` no suman lo
