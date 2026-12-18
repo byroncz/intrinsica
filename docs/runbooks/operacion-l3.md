@@ -1324,8 +1324,8 @@ locales (`uv run`).
 | `l3_phase_sizes.py` | Cuenta, por θ y por fase (`c` y `os`), cuántas fases alcanzan cada tamaño en ticks (ITSC-431): lee solo `c_ticks` y `os_ticks` de cada `summaries.parquet`, un row group a la vez, con lectores en paralelo; da `fases`, `ge_<N>`, `puntos` y `pares` | sin `args`; por tramos, `--from 2018-01 --to 2020-12` |
 | `l3_complexity_probe.py` | Sonda de la familia X (ITSC-432): Hurst (DFA-1) y entropía de permutación de una ventana de cada fase contra el barajado y contra un sustituto que conserva el espectro (IAAFT), redundancia con las columnas de F, T y `c_ticks` y costo por punto; lee L1, `events`, `summaries`, `path` y `spectrum` sobre un θ y una lista de meses; da D, piso, ρ y el veredicto `sigue\|retirada` por medida | `--theta <θ> --months YYYY-MM,YYYY-MM` |
 | `l3_tick_pairs.py` | Sonda previa de la familia J (ITSC-433): sobre los pares de ticks seguidos de L1 de una lista de meses cuenta cuántos comparten hora (misma `transact_time` y mismo milisegundo), arma la tabla de transición de lado por cambio de precio y da la fracción de escalera, la reversión y la autocorrelación del cambio de precio | `--months YYYY-MM,YYYY-MM` |
-
 | `l3_overshoot_census.py` | Censo del recorrido del overshoot en veces umbral, `osv` (ITSC-443): lee solo `events.parquet` de L2 y cuenta, por θ, semana, mes y dirección, los eventos por tramo de `osv` y los que cubren el costo y la comisión; escribe tres tablas y una ficha en `analysis/` de viz | `--cost 0.00200200 --fee 0.00100000` |
+| `l2_exit_entry_census.py` | Censo de salir o entrar al final del overshoot según lo que se conoce en la confirmación (ITSC-445): lee solo `events.parquet` de L2, agrupa los eventos por `excess`, `c_span` y `prev_osv` y guarda, por grupo, las sumas de los resultados de salir (`ga`, `follow`, `a_k`) y de entrar (`b1`, `b2`, `b_k`); escribe dos tablas y una ficha en `analysis/` de viz | `--min-theta 0.002`; por tramos, añade `--from 2018-01 --to 2020-12` |
 
 El apply del stack `ops` publica todos estos scripts en `scripts/`; verifica con
 `gcloud storage ls gs://<proyecto>-ops/scripts/`.
@@ -2816,6 +2816,121 @@ estado crece con las filas de salida, no con los eventos.
 **En local.** `uv run layers/ops_tools/scripts/l3_overshoot_census.py --cost 0.002002 --fee 0.001
 --catalog <thetas.yaml> --events-root <raíz L2 hive> --analysis-root /tmp/analysis --from 2023-03 --to 2023-04`.
 Las pruebas: `uv run pytest layers/ops_tools/tests/test_l3_overshoot_census.py`.
+
+### `l2_exit_entry_census.py`
+
+Responde, sin entrenar nada, si lo que se conoce **en la confirmación** cambia el resultado de dos usos del
+final del overshoot (ITSC-445): **salir** a tiempo habiendo entrado en la confirmación `C`, o **entrar** en el
+extremo `E`, contra el evento. Agrupa los eventos por tres variables y guarda, por grupo, conteos y sumas. Solo
+cuenta y suma: no ajusta, no predice y no dibuja; la lectura la hace el arquitecto y no va al repo. **No lee L3
+ni ticks:** solo `events.parquet` de L2, un row group a la vez y con ocho columnas. No tiene `--cost` ni `--fee`:
+los costos se restan al leer, de las sumas y de los conteos. Abre cada archivo por su ruta completa, por la
+[trampa del 403](#la-trampa-del-403-por-prefijo); `ops-script` ya lee L2 y ya crea objetos bajo `analysis/` de
+viz, así que no pide permisos nuevos.
+
+1. Comprueba que el script está publicado (el apply del stack `ops` lo sube tras el merge):
+   `gcloud storage ls gs://<proyecto>-ops/scripts/l2_exit_entry_census.py`.
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l2_exit_entry_census.py
+   args   = --min-theta 0.002
+   ```
+
+   `--min-theta 0.002` lee solo los θ del catálogo **estrictamente mayores** que 0,2 %: el análisis no usa los
+   demás y son el 99,16 % de los eventos. Sin él, la corrida completa se proyecta en 58 a 63 minutos (0,30 M
+   eventos/s medidos en 4 núcleos, contra 0,83 M/s de `l3_overshoot_census.py`), sin margen frente al tope de
+   3.600 s del job. Sin `args` lee todos los θ y todo el histórico de L2. Deja:
+
+   ```text
+   gs://<proyecto>-viz/analysis/l2/provider=binance/market=spot/asset=BTCUSDT/exit-entry-census/<desde>_<hasta>/
+   ├── groups.parquet
+   ├── files.parquet
+   └── meta.json
+   ```
+
+   Los argumentos son los de `l3_overshoot_census.py`, sin `--cost` ni `--fee`: `--from` y `--to` (meses),
+   `--sample`, `--readers` (θ leídos a la vez, 8 por defecto), `--analysis-root`, `--catalog`, `--events-root`,
+   `--l3-root` (se acepta y no se usa) y `--provider`, `--market`, `--asset`. Más uno propio: `--min-theta
+   <fracción>` (0 ≤ valor < 1; fuera de ese rango sale con 2). `meta.json` guarda `min_theta` (nulo si no se
+   pasó) y en `thetas`, solo los θ que entraron. **No pisa:** si el destino ya tiene
+   `meta.json`, sale con 2 antes de leer; elige otro `--sample`.
+
+   **Cuánto tarda.** No está medido en la nube. Cada θ es una cadena que se lee en orden, un archivo tras otro,
+   porque el resultado de un evento depende del siguiente y su variable `prev_osv`, del anterior: el paralelismo
+   es **por θ**, no por mes, y el θ con más eventos manda el tiempo. El job vence a los 3.600 s: si no alcanza,
+   lánzalo por tramos de meses con `--from` y `--to` (cada tramo en su `--sample`). Las llaves
+   (θ, año, dirección, variable, tramo) no dependen del archivo, así que dos tramos se suman; el par que une el
+   último mes de un tramo con el primero del siguiente no se cuenta (su evento queda sin siguiente y el otro, sin
+   anterior, tramo 26). El `pared_s` de la última línea es el dato para la próxima vez.
+
+3. Lee el log: una línea por θ al cerrarlo
+   (`θ=… archivos=… faltantes=… events=… no_os=… chain_pairs=… celdas=…`), las rutas escritas y, como última línea:
+
+   ```text
+   exit-entry census: thetas=<θ con archivo> archivos=<leídos> faltantes=<sin events.parquet o ilegibles> eventos=<total> pared_s=<segundos>
+   ```
+
+4. **Cómo saber que terminó bien.** Las tres condiciones juntas:
+
+   - `meta.json` existe (se escribe de última: si falta, la corrida se cortó; borra la carpeta a mano o usa otro
+     `--sample`) y el código de salida es 0.
+   - `faltantes` es 0, o los de `meta.json` → `missing_files` se explican (un mes sin `events.parquet`, un archivo
+     ilegible con su motivo).
+   - Los cruces con las sondas hermanas (los hace el arquitecto al leer): por θ, año y dirección, `events` y
+     `no_os` de `groups` (`var` 0) igualan a la tabla mensual de `l3_overshoot_census.py` sumada por año, y
+     `osv_sum` coincide salvo redondeo de coma flotante. Con `l2_window_daily.py` el cruce es más débil, porque
+     este script no lee `reference_agg_trade_id` y empareja aunque la cadena de L2 se rompa, no corta el par en un
+     mes sin eventos y, con `--to`, no lee el mes siguiente: solo sin meses vacíos y sin `--to`, `chain_pairs` por
+     θ de `files` es igual a `pairs` + `chain_breaks` de `l2_window_daily.py`, y `follow_sum` coincide (salvo
+     redondeo) únicamente si `chain_breaks` es 0.
+
+   El script se niega a escribir la ficha, y sale con 1, si por θ y por (año, dirección) los tramos de una
+   variable no suman el total (`var` 0) en `events`, `no_os` y `with_next`; si `groups` y `files` no suman lo
+   mismo en `events` y `no_os`; o si `with_next` no es igual a la suma de `chain_pairs` (un evento tiene siguiente
+   exactamente cuando hay un par). Descarga los tres archivos y compártelos con el arquitecto.
+
+**Qué trae cada tabla.** `groups.parquet`: una fila por (`theta`, `year`, `direction`, `var`, `bin`) con `events`
+mayor que cero. `year` es el año UTC de `confirm_time`, **no el del archivo** (en L2 un evento se guarda en el mes
+en que confirma el evento siguiente, ADR-L2-06) y `direction`, 1 subida o −1 bajada. `var` 0 es el total sin
+agrupar (`bin` 0); `var` 1, 2 y 3 son las tres variables de abajo. `files.parquet`: una fila por archivo leído,
+también con cero eventos: `theta`, `year` y `month` (los del archivo), `events`, `no_os` y `chain_pairs` (el par
+se cuenta en el archivo del segundo evento).
+
+Con R, C y E los precios de referencia, confirmación y extremo, `d` la dirección y θ el umbral:
+
+| `var` | Variable | Tramo (decimal exacto, nunca `float`) |
+|---|---|---|
+| 1 | `excess` = `abs(C − R) / (R·θ) − 1` | Bordes 0,001; 0,01; 0,02; 0,05; 0,1; 0,25; 0,5; 1: tramos 0 a 8 |
+| 2 | `c_span` = `confirm_time − reference_time` (µs) | 0 si vale 0; si no, 1 más los bordes de `l2_event_census.py` (29) que alcanza: 1 a 30 |
+| 3 | `prev_osv`, el `osv` del evento anterior del mismo θ | 0 si el anterior no tuvo overshoot; si lo tuvo, 1 más el tramo de `l3_overshoot_census.py` (24 bordes): 1 a 25; 26 si no hay anterior |
+
+| Columna | Qué es |
+|---|---|
+| `events`, `no_os`, `with_next` | Eventos; sin overshoot (`extreme_agg_trade_id` = `confirm_agg_trade_id`); con evento siguiente |
+| `osv_sum`, `osv_sq_sum` | Σ `osv` y Σ `osv²`, con `osv` = `abs(E − C) / (R·θ)` |
+| `ga_sum`, `ga_sq_sum` | Caso A, salir: `ga` = `d·(E − C) / (C·θ)`, entrar en `C` y salir en `E` |
+| `follow_sum`, `follow_sq_sum` | `follow` = `d·(C′ − C) / (C·θ)`: salir en la confirmación siguiente |
+| `b1_sum`, `b1_sq_sum` | Caso B, entrar: `b1` = `−d·(C′ − E) / (E·θ)`, entrar en `E` contra el evento y salir en `C′` |
+| `b2_sum`, `b2_sq_sum` | `b2` = `−d·(E′ − E) / (E·θ)`: salir en `E′` |
+| `fill_k05`, `fill_k1`, `fill_k2` | Eventos con siguiente que alcanzan el nivel `P` = `C·(1 + d·k·θ)`, con k = 0,5, 1 y 2 (`d·(E − C) ≥ k·C·θ`, decimal exacto) |
+| `a_<k>_sum`, `a_<k>_sq_sum` | `a_k` = `k` si se alcanza el nivel; si no, `follow`. Solo eventos con siguiente |
+| `b_<k>_sum`, `b_<k>_sq_sum` | `b_k` = `−d·(C′ − P) / (P·θ)` si se alcanza; si no, no hay operación (suma 0 y no cuenta en `fill_<k>`) |
+
+**El último evento de la serie de un θ** (y el anterior a un mes faltante) cuenta en `events`, `no_os`, `osv` y
+`ga`, pero no en `with_next` ni en nada que use `C′` o `E′`. Los promedios salen así: `a_<k>` =
+`a_<k>_sum / with_next`; `b_<k>` = `b_<k>_sum / fill_<k>`; `follow`, `b1` y `b2`, su suma sobre `with_next`; `ga` y
+`osv`, sobre `events`. El error estándar sale de la suma y de la suma de cuadrados. **Son resultados en el papel:**
+precios de confirmación, sin corrimiento ni costos; no son una ventaja operable.
+
+**Memoria.** Un row group a la vez, con ocho columnas, más el evento que espera a su siguiente y su tramo de
+`osv`. El estado de un θ son sus celdas de salida (año × dirección × tramos), no los eventos: crece con las filas
+de salida. Un archivo es todo o nada: sus celdas entran a la cadena solo si se leyó entero y cuadra.
+
+**En local.** `uv run layers/ops_tools/scripts/l2_exit_entry_census.py --catalog <thetas.yaml> --events-root
+<raíz L2 hive> --analysis-root /tmp/analysis --from 2023-03 --to 2023-04`. Las pruebas:
+`uv run pytest layers/ops_tools/tests/test_l2_exit_entry_census.py`.
 
 ### La trampa del 403 por prefijo
 
