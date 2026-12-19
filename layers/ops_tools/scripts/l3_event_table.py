@@ -11,7 +11,7 @@ una prueba compara la declaración con el contrato. Al final de cada fila van `f
 `file_month` (int8), el año y el mes de la partición: 82 columnas en total.
 
 La unión es por posición, y se verifica antes de copiar nada. Los cinco archivos de una partición
-tienen el mismo esquema que declara el contrato, los mismos row groups y las mismas filas; y en cada
+tienen el mismo esquema que declara el contrato (nombre, tipo y si admite nulos), los mismos row groups y las mismas filas; y en cada
 row group, `theta` y `confirm_agg_trade_id` de cada familia igualan a los de `events`, fila por fila.
 `confirm_agg_trade_id` crece estrictamente dentro del θ de principio a fin, también entre meses y
 años. Una partición que no cumple no deja ninguna fila y queda como faltante, con su motivo.
@@ -184,9 +184,7 @@ FILE_COLUMNS: dict[str, list[tuple[str, pa.DataType, bool]]] = {
         column("os_energy_loc", F64, True),
     ],
 }
-EXPECTED = {
-    name: [(n, t) for n, t, _ in columns] for name, columns in FILE_COLUMNS.items()
-}
+EXPECTED = {name: list(columns) for name, columns in FILE_COLUMNS.items()}
 FILE_YEAR, FILE_MONTH = "file_year", "file_month"
 # Las 82 columnas de salida: las 11 de events, los datos de cada familia (sin theta ni la clave) y la
 # partición.
@@ -361,10 +359,11 @@ def shape_text(shape: list[int]) -> str:
 def check_files(files: dict[str, pq.ParquetFile]) -> list[int]:
     """Esquema de cada archivo y mismos row groups y filas que `events`; devuelve las filas por row group."""
     for name, file in files.items():
-        got = [(f.name, f.type) for f in file.schema_arrow]
+        got = [(f.name, f.type, f.nullable) for f in file.schema_arrow]
         if got != EXPECTED[name]:
             raise PartitionError(
-                f"{name}.parquet con otro esquema: {[(n, str(t)) for n, t in got]}"
+                f"{name}.parquet con otro esquema: "
+                f"{[(n, str(t), 'nulo' if null else 'no nulo') for n, t, null in got]}"
             )
     shapes = {
         name: [file.metadata.row_group(i).num_rows for i in range(file.num_row_groups)]

@@ -558,6 +558,19 @@ def test_a_file_with_another_schema_makes_the_partition_missing(lake, capsys):
     )
 
 
+def test_a_file_that_allows_nulls_where_the_contract_does_not_makes_the_partition_missing(
+    lake, capsys
+):
+    # Mismos nombres y tipos que el contrato, pero todos los campos anulables.
+    lax = pa.schema([pa.field(n, t, nullable=True) for n, t, _ in FILE_COLUMNS["fit"]])
+    write_file(lake / "l3", A, "2025-01", "fit", [400, 500], schema=lax)
+    code, text = run(lake, capsys)
+    assert code == 0
+    assert_only_this_partition_is_missing(
+        lake, text, A, "2025-01", "fit.parquet con otro esquema"
+    )
+
+
 def test_a_unreadable_file_makes_the_partition_missing(lake, capsys):
     partition(lake / "l3", A, "2025-01", "path").write_bytes(b"no es parquet")
     code, text = run(lake, capsys)
