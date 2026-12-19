@@ -571,6 +571,29 @@ def test_a_file_that_allows_nulls_where_the_contract_does_not_makes_the_partitio
     )
 
 
+def test_a_read_that_fails_while_copying_after_writing_rows_is_not_a_missing_partition(
+    lake, capsys, monkeypatch
+):
+    # A/2024-12 tiene dos row groups (2 y 1 filas). La primera pasada solo lee theta y la clave; la
+    # segunda falla al leer las columnas de datos del row group 1, con 2 filas ya escritas.
+    original = pq.ParquetFile.read_row_group
+
+    def flaky(self, i, columns=None, *rest, **kwargs):
+        if i == 1 and columns is not None and "c_ticks" in columns:
+            raise OSError("página corrupta")
+        return original(self, i, columns, *rest, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", flaky)
+    code, text = run(lake, capsys, *ARGS, "--readers", "1")
+    assert code == 1
+    assert f"FALLO θ={A} 2024-12: falló a medias tras escribir 2 filas" in text
+    assert "OSError: página corrupta" in text
+    assert "relanza con otro --sample" in text
+    assert "no suman lo mismo" not in text
+    assert not (out_dir(lake) / "meta.json").exists()
+    assert not (out_dir(lake) / "files.parquet").exists()
+
+
 def test_a_unreadable_file_makes_the_partition_missing(lake, capsys):
     partition(lake / "l3", A, "2025-01", "path").write_bytes(b"no es parquet")
     code, text = run(lake, capsys)

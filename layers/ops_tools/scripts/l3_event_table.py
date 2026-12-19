@@ -46,7 +46,9 @@ Args (todos opcionales):
 
 Faltantes: un `(θ, mes)` del rango sin `events.parquet`, o con una familia ausente, ilegible, con
 otro esquema o que no cumple la unión, es un faltante y no deja ninguna fila. El script sigue con
-las demás particiones.
+las demás particiones. Una excepción: si una lectura falla en la segunda pasada (la que copia) y la
+partición ya escribió filas, no es un faltante, porque esas filas no se pueden retirar de la tabla; la
+corrida sale con 1 con el motivo «falló a medias tras N filas escritas» y sin `meta.json`.
 
 No pisa: si el destino ya tiene `meta.json`, sale con 2 antes de leer. Con `ops-script`, la cuenta
 solo crea objetos bajo `analysis/` de viz: una corrida que falló no se reescribe, se relanza con
@@ -69,7 +71,7 @@ una partición leída; `particiones`, las leídas; `faltantes`, los `(θ, mes)` 
 que no cumplen.
 
 Códigos: 0 si leyó al menos una partición completa; 1 si ninguna, si no se puede listar o leer el
-catálogo, si no puede escribir o si el cruce interno no cuadra; 2 por uso (incluido un destino que
+catálogo, si no puede escribir, si una partición falla a medias al copiar o si el cruce interno no cuadra; 2 por uso (incluido un destino que
 ya tiene `meta.json`).
 """
 
@@ -235,6 +237,10 @@ class PartitionError(Exception):
 
 class WriteError(Exception):
     """No se pudo escribir una tabla: no es un faltante, es un fallo de la corrida (sale con 1)."""
+
+
+class PartialPartitionError(Exception):
+    """Una lectura falló en la segunda pasada, con filas de la partición ya escritas: sale con 1."""
 
 
 @dataclass
@@ -517,6 +523,7 @@ def build_theta(
                 result.missing.append((month, reason))
                 continue
             year, number = int(month[:4]), int(month[5:])
+            rows_before = sum(writer.rows.values())
             try:
                 with ExitStack() as stack:
                     files = {}
@@ -534,7 +541,16 @@ def build_theta(
                     no_os = copy_partition(files, shape, year, number, writer)
             except WriteError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - una partición ilegible es un faltante
+            except Exception as exc:  # una partición ilegible es un faltante
+                written = sum(writer.rows.values()) - rows_before
+                if written:
+                    # La primera pasada ya verificó la partición: esto falló al copiar, con filas
+                    # en la tabla que no se pueden retirar. No es un faltante.
+                    raise PartialPartitionError(
+                        f"θ={theta} {month}: falló a medias tras escribir {written:,} filas "
+                        f"({type(exc).__name__}: {exc}); las tablas de este destino no sirven: "
+                        "relanza con otro --sample"
+                    ) from exc
                 reason = (
                     str(exc)
                     if isinstance(exc, PartitionError)
@@ -728,6 +744,9 @@ def run(parser: argparse.ArgumentParser, ns: argparse.Namespace) -> int:
             )
             for year in sorted(result.written):
                 log(f"tabla en {dest}/theta={theta}/year={year:04d}/table.parquet")
+    except PartialPartitionError as exc:
+        log(f"FALLO {exc}")
+        return 1
     except Exception as exc:  # noqa: BLE001 - sin salida completa no hay ficha
         log(f"FALLO no se pudo escribir en {dest}: {type(exc).__name__}: {exc}")
         return 1

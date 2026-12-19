@@ -3056,7 +3056,11 @@ del contrato, los mismos row groups y las mismas filas; y en cada row group, `th
 familia deben igualar a los de `events`, fila por fila. La clave de `events` debe crecer estrictamente, también por
 encima de la última clave del mes anterior del mismo θ. Una partición del rango sin `events.parquet`, o con una familia
 ausente, ilegible, con otro esquema o que no cumple lo anterior, **no deja ninguna fila** y queda en `missing_files` con su
-motivo; el script sigue con las demás. Un fallo al escribir una tabla no es un faltante: la corrida sale con 1.
+motivo; el script sigue con las demás. Un fallo al escribir una tabla no es un faltante: la corrida sale con 1. Tampoco lo
+es una lectura que falla al copiar (la segunda pasada) cuando la partición ya escribió filas, por ejemplo una página
+corrupta o un error transitorio de GCS a mitad de un archivo: esas filas no se pueden retirar, así que la corrida sale con
+1, sin `meta.json`, con el motivo `θ=… <mes>: falló a medias tras N filas escritas`. Las tablas de ese destino no sirven:
+relanza con otro `--sample`. El esquema que se compara incluye si la columna admite nulos.
 
 **Memoria.** Un row group a la vez por θ: cinco row groups de entrada y el escritor del año en curso. El pico no crece con el
 mes ni con el año.
