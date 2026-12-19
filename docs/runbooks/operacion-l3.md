@@ -1326,6 +1326,7 @@ locales (`uv run`).
 | `l3_tick_pairs.py` | Sonda previa de la familia J (ITSC-433): sobre los pares de ticks seguidos de L1 de una lista de meses cuenta cuántos comparten hora (misma `transact_time` y mismo milisegundo), arma la tabla de transición de lado por cambio de precio y da la fracción de escalera, la reversión y la autocorrelación del cambio de precio | `--months YYYY-MM,YYYY-MM` |
 | `l3_overshoot_census.py` | Censo del recorrido del overshoot en veces umbral, `osv` (ITSC-443): lee solo `events.parquet` de L2 y cuenta, por θ, semana, mes y dirección, los eventos por tramo de `osv` y los que cubren el costo y la comisión; escribe tres tablas y una ficha en `analysis/` de viz | `--cost 0.00200200 --fee 0.00100000` |
 | `l2_exit_entry_census.py` | Censo de salir o entrar al final del overshoot según lo que se conoce en la confirmación (ITSC-445): lee solo `events.parquet` de L2, agrupa los eventos por `excess`, `c_span` y `prev_osv` y guarda, por grupo, las sumas de los resultados de salir (`ga`, `follow`, `a_k`) y de entrar (`b1`, `b2`, `b_k`); escribe dos tablas y una ficha en `analysis/` de viz | `--min-theta 0.002`; por tramos, añade `--from 2018-01 --to 2020-12` |
+| `l3_event_table.py` | Tabla ancha de eventos (ITSC-454): une por posición `events.parquet` de L2 y `summaries`, `path`, `fit` y `spectrum` de L3 de cada `(θ, mes)` y escribe una fila por evento con las 82 columnas, por θ y año; solo une y copia, no calcula ni convierte; deja las tablas, `files.parquet` y una ficha en `analysis/` de viz | `--min-theta 0.0109 --from 2017-08 --to 2026-10` |
 
 El apply del stack `ops` publica todos estos scripts en `scripts/`; verifica con
 `gcloud storage ls gs://<proyecto>-ops/scripts/`.
@@ -2964,6 +2965,109 @@ de salida. Un archivo es todo o nada: sus celdas entran a la cadena solo si se l
 **En local.** `uv run layers/ops_tools/scripts/l2_exit_entry_census.py --catalog <thetas.yaml> --events-root
 <raíz L2 hive> --analysis-root /tmp/analysis --from 2023-03 --to 2023-04`. Las pruebas:
 `uv run pytest layers/ops_tools/tests/test_l2_exit_entry_census.py`.
+
+### `l3_event_table.py`
+
+Arma **la tabla ancha de eventos** (ITSC-454): una fila por evento con todas las columnas de L2 y de las cuatro
+familias de L3, para trabajar con ellas fuera del lago. Solo une y copia: no calcula ningún indicador, no convierte
+ningún tipo, no redondea y no decide nada. Cada archivo se abre por su ruta completa, por la
+[trampa del 403](#la-trampa-del-403-por-prefijo); `ops-script` ya lee L2 y L3 y ya crea objetos bajo `analysis/` de
+viz, así que no pide permisos nuevos.
+
+1. Comprueba que el script está publicado (el apply del stack `ops` lo sube tras el merge):
+   `gcloud storage ls gs://<proyecto>-ops/scripts/l3_event_table.py`.
+
+2. Lanza *Actions → Run job* (rama `main`) con `job` = `ops-script`:
+
+   ```text
+   script = gs://<proyecto>-ops/scripts/l3_event_table.py
+   args   = --min-theta 0.0109 --from 2017-08 --to 2026-10
+   ```
+
+   `--min-theta 0.0109` lee solo los θ del catálogo **estrictamente mayores** que 1,09 % (13 θ). Sin `args` lee todos
+   los θ y todo el histórico de L2. Deja:
+
+   ```text
+   gs://<proyecto>-viz/analysis/l3/provider=binance/market=spot/asset=BTCUSDT/event-table/<desde>_<hasta>/
+   ├── theta=<θ>/year=<YYYY>/table.parquet
+   ├── files.parquet
+   └── meta.json
+   ```
+
+   Los argumentos son los de `l3_duration_census.py` más `--min-theta <fracción>` (0 ≤ valor < 1; fuera de ese rango
+   sale con 2): `--from` y `--to` (meses), `--sample`, `--readers` (θ procesados a la vez, uno por lector, 8 por
+   defecto; los meses de un θ van en orden), `--analysis-root`, `--catalog`, `--events-root`, `--l3-root` y
+   `--provider`, `--market`, `--asset`. **No pisa:** si el destino ya tiene `meta.json`, sale con 2 antes de leer; la
+   cuenta de `ops-script` solo crea objetos, así que una corrida que falló no se reescribe: se relanza con otro
+   `--sample`.
+
+   **Cuánto tarda.** Una lectura por archivo: 13 θ × 111 meses × 5 archivos son 7.215. ITSC-446 leyó 2.886 archivos en
+   232,6 s con 8 lectores (0,645 s de lector por archivo, con cálculo incluido); 13 θ en 8 lectores son dos tandas de
+   unos 358 s, es decir, unos 12 minutos contra el tope de 3.600 s del job. Cada partición se recorre dos veces
+   (primero las claves, después las columnas), pero la primera lee solo dos columnas por archivo. Si no alcanza, lánzalo por
+   tramos con `--from` y `--to`, cada uno en su `--sample`.
+
+3. Lee el log: una línea por θ al cerrarlo (`θ=… particiones=… faltantes=… filas=… no_os=… tablas=…`), una línea
+   `FALLO θ=… <mes>: <motivo>` por cada partición que no cumple, las rutas escritas y, como última línea:
+
+   ```text
+   event table: thetas=<θ con partición leída> particiones=<leídas> faltantes=<sin events.parquet o que no cumplen> filas=<total> pared_s=<segundos>
+   ```
+
+4. **Cómo saber que terminó bien.** Las tres condiciones juntas:
+
+   - `meta.json` existe (se escribe de última: si falta, la corrida se cortó; usa otro `--sample`) y el código de
+     salida es 0.
+   - `faltantes` es 0, o los de `meta.json` → `missing_files` se explican (un mes sin `events.parquet`, una familia
+     ausente, ilegible o que no cuadra, cada una con su motivo).
+   - Las filas de las tablas, la suma de `events` de `files.parquet` y las filas de la ficha son el mismo número, también
+     por θ. El script se niega a escribir `files.parquet` y la ficha, y sale con 1, si no cuadra.
+
+   Descarga la carpeta de salida y guarda una copia: la tabla del lago actual queda como referencia para comprobar el
+   lago que se reconstruya después. Comparte con el arquitecto la ficha, `files.parquet` y las tablas de 2022 a 2026.
+
+**Qué trae cada archivo.**
+
+- `theta=<θ>/year=<YYYY>/table.parquet`: las filas de las particiones de ese año, en orden de mes, con un row group de
+  salida por row group de entrada y ZSTD. **El año es el de la partición** (`file_year`), no el de `confirm_time`:
+  en L2 un evento se guarda en el mes en que confirma el evento siguiente (ADR-L2-06). Solo existe si el año tiene
+  al menos una fila. Dentro de un θ, `confirm_agg_trade_id` crece estrictamente de principio a fin, también entre
+  meses y entre años.
+- `files.parquet`: una fila por partición leída, también con cero filas: `theta` (texto), `year`, `month`, `events` y
+  `no_os` (filas con `extreme_agg_trade_id` = `confirm_agg_trade_id`).
+- `meta.json`: script, versión de ops_tools, ejecución, fecha, rango de meses, θ pedidos y leídos, las 82 columnas con
+  su tipo, filas totales y por θ, tablas escritas con sus filas, faltantes con su motivo y segundos de pared.
+
+**Las 82 columnas**, en este orden y con los nombres, tipos y nulos del lago (el contrato está en
+[`docs/data-contracts.md`](../data-contracts.md), «Salida Parquet de L2» y «Salida Parquet de L3»; el script declara
+las 80 columnas del lago y una prueba las compara con el contrato):
+
+| Columnas | Cuántas | Origen |
+|---|---|---|
+| `reference_price` … `theta` | 11 | `events.parquet` de L2, en su orden |
+| `c_ticks` … `confirm_instant_price_worst` | 17 | `summaries.parquet`, sin `theta` ni `confirm_agg_trade_id` |
+| `c_realized_var` … `c_t75` | 13 | `path.parquet`, ídem |
+| `c_slope` … `ev_jump_share` | 9 | `fit.parquet`, ídem |
+| `c_fourier_band_1` … `os_energy_loc` | 30 | `spectrum.parquet`, ídem |
+| `file_year` (int16), `file_month` (int8) | 2 | El año y el mes de la partición |
+
+**La unión es por posición y se verifica antes de copiar.** Los cinco archivos de una partición deben tener el esquema
+del contrato, los mismos row groups y las mismas filas; y en cada row group, `theta` y `confirm_agg_trade_id` de cada
+familia deben igualar a los de `events`, fila por fila. La clave de `events` debe crecer estrictamente, también por
+encima de la última clave del mes anterior del mismo θ. Una partición del rango sin `events.parquet`, o con una familia
+ausente, ilegible, con otro esquema o que no cumple lo anterior, **no deja ninguna fila** y queda en `missing_files` con su
+motivo; el script sigue con las demás. Un fallo al escribir una tabla no es un faltante: la corrida sale con 1. Tampoco lo
+es una lectura que falla al copiar (la segunda pasada) cuando la partición ya escribió filas, por ejemplo una página
+corrupta o un error transitorio de GCS a mitad de un archivo: esas filas no se pueden retirar, así que la corrida sale con
+1, sin `meta.json`, con el motivo `θ=… <mes>: falló a medias tras N filas escritas`. Las tablas de ese destino no sirven:
+relanza con otro `--sample`. El esquema que se compara incluye si la columna admite nulos.
+
+**Memoria.** Un row group a la vez por θ: cinco row groups de entrada y el escritor del año en curso. El pico no crece con el
+mes ni con el año.
+
+**En local.** `uv run layers/ops_tools/scripts/l3_event_table.py --catalog <thetas.yaml> --events-root <raíz L2 hive>
+--l3-root <raíz L3 hive> --analysis-root /tmp/analysis --min-theta 0.0109 --from 2024-12 --to 2025-01`. Las pruebas:
+`uv run pytest layers/ops_tools/tests/test_l3_event_table.py`.
 
 ### La trampa del 403 por prefijo
 
