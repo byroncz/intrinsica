@@ -166,7 +166,7 @@ FILE_COLUMNS: dict[str, list[tuple[str, pa.DataType, bool]]] = {
         column("c_t50", F64, True),
         column("c_t75", F64, True),
     ],
-    "fit": [
+    "fit": [  # el contrato ordena por medida y luego por fase: c_slope, os_slope, ev_slope, c_accel…
         *KEYS,
         *[
             column(f"{phase}_{measure}", F64, True)
@@ -184,7 +184,6 @@ FILE_COLUMNS: dict[str, list[tuple[str, pa.DataType, bool]]] = {
         column("os_energy_loc", F64, True),
     ],
 }
-# fit: el contrato ordena c_slope, os_slope, ev_slope, c_accel, ... (por medida, luego por fase).
 EXPECTED = {
     name: [(n, t) for n, t, _ in columns] for name, columns in FILE_COLUMNS.items()
 }
@@ -234,6 +233,10 @@ class InputError(Exception):
 
 class PartitionError(Exception):
     """Una partición no cumple la unión: queda como faltante con este motivo."""
+
+
+class WriteError(Exception):
+    """No se pudo escribir una tabla: no es un faltante, es un fallo de la corrida (sale con 1)."""
 
 
 @dataclass
@@ -482,7 +485,10 @@ def copy_partition(
         no_os += pc.sum(
             pc.cast(pc.equal(events[EXTREME_KEY], events[KEY]), pa.int64())
         ).as_py()
-        writer.write(year, table)
+        try:
+            writer.write(year, table)
+        except Exception as exc:
+            raise WriteError(f"{type(exc).__name__}: {exc}") from exc
         del events, arrays, table
     return no_os
 
@@ -507,7 +513,9 @@ def build_theta(
                 continue
             absent = [f"{n}.parquet" for n in L3_FAMILIES if paths[n] is None]
             if absent:
-                result.missing.append((month, f"falta {', '.join(absent)}"))
+                reason = f"falta {', '.join(absent)}"
+                log(f"FALLO θ={theta} {month}: {reason}")
+                result.missing.append((month, reason))
                 continue
             year, number = int(month[:4]), int(month[5:])
             try:
@@ -525,6 +533,8 @@ def build_theta(
                     shape = check_files(files)
                     last = verify_keys(files, shape, previous)
                     no_os = copy_partition(files, shape, year, number, writer)
+            except WriteError:
+                raise
             except Exception as exc:  # noqa: BLE001 - una partición ilegible es un faltante
                 reason = (
                     str(exc)
